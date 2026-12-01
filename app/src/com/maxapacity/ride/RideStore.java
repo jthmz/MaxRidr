@@ -206,6 +206,24 @@ final class RideStore {
         mark(c, file, "deck", ON_MAC);
     }
 
+    /**
+     * Forgets which rides the Deck has, so every one is offered to it again.
+     * For a Deck that has lost some: it says which it still holds, and those
+     * are marked again without travelling.
+     */
+    static void forgetOnMac(Context c) {
+        JSONArray rides = load(c);
+        boolean changed = false;
+        for (int i = 0; i < rides.length(); i++) {
+            JSONObject r = rides.optJSONObject(i);
+            if (r != null && r.has("deck")) {
+                r.remove("deck");
+                changed = true;
+            }
+        }
+        if (changed) save(c, rides);
+    }
+
     private static void mark(Context c, String file, String key, String value) {
         JSONArray rides = load(c);
         for (int i = 0; i < rides.length(); i++) {

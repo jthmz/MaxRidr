@@ -17,6 +17,9 @@
     <!-- Chop-for-flashlight gesture. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Asked for on the home Deck phone only, from its own screen: a receiver the phone puts
+         to sleep cannot take a ride in. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- Crash alert: texts the rider's location to their chosen contact. Off

@@ -66,6 +66,18 @@ final class WhatsNew {
 
     /** Newest first. */
     static final Note[] NOTES = {
+        new Note(15, "December 2026",
+                new Item(Icons.CIRCLE_CHECK, "Know your rides got home",
+                        "When rides reach your Deck with the phone in your pocket, a quiet notice"
+                                + " says so, and the home screen tells you the next time you look."
+                                + " Deck shows what is home and what is still waiting."),
+                new Item(Icons.SMARTPHONE, "A home phone that knows its riders",
+                        "A phone set up as your home Deck now names each riding phone, shows what"
+                                + " it has sent, says when one has just paired, and can turn one"
+                                + " away."),
+                new Item(Icons.REFRESH_CW, "A new home phone gets every ride",
+                        "If your home Deck holds fewer rides than this phone has sent, Deck says"
+                                + " so and sends them again in one tap.")),
         new Note(14, "November 2026",
                 new Item(Icons.ROUTE, "Ride your benchmark again",
                         "Pin a baseline ride in the home Deck inbox. After a sprocket swap, confirm the same loop and tap how it felt."),

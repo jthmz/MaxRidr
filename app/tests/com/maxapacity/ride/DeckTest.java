@@ -51,8 +51,14 @@ public class DeckTest {
   @Before public void setUp() {
     c = RuntimeEnvironment.getApplication();
     Units.prefs(c).edit().clear().apply();
+    c.getSharedPreferences("home-deck", 0).edit().clear().apply();
     File[] rides = RideStore.dir(c).listFiles();
     if (rides != null) for (File f : rides) f.delete();
+    // What one test leaves in the app's own memory is not the next one's business.
+    DeckJob.running = 0;
+    PhoneDeck.watched = false;
+    c.getSystemService(android.app.NotificationManager.class).cancelAll();
+    c.getSystemService(android.app.job.JobScheduler.class).cancelAll();
   }
 
   @After public void tearDown() throws IOException {
@@ -576,6 +582,346 @@ public class DeckTest {
     synchronized (heard) {
       assertTrue(heard.toString(), heard.toString().contains("GET /api/state"));
       assertFalse("no key goes to an address that has only just been found", heard.toString().toLowerCase().contains("x-deck-token"));
+    }
+  }
+
+  // ---- Auto-sync: the runs the system makes, and what the rider is told -------
+
+  /** The runs waiting with the system to send rides home. */
+  List<android.app.job.JobInfo> runsAsked() {
+    return c.getSystemService(android.app.job.JobScheduler.class).getAllPendingJobs();
+  }
+
+  /** The system starts its run, the way it does when the phone reaches Wi-Fi. Returns once it has ended. */
+  DeckJob systemRun() throws Exception {
+    DeckJob run = org.robolectric.Robolectric.buildService(DeckJob.class).create().get();
+    assertTrue("the run goes on after it is started", run.onStartJob(null));
+    until("the system's run to end", () -> org.robolectric.Shadows.shadowOf(run).getIsJobFinished());
+    return run;
+  }
+
+  @Test public void aDeckThatKeepsRefusingIsLeftToTheSystemsOwnWaitsNotAskedAgainAtOnce() throws Exception {
+    fake = new FakeDeck(false);
+    fake.full = true;
+    Deck.usb = fake.address();
+    seedRides(2);
+    Deck d = Deck.start(c);
+
+    // Tried from the app itself: it fails, and the system is asked to come back for the rides.
+    Object[] first = offload(d);
+    assertEquals(false, first[0]);
+    assertEquals("The offload drive is full", first[1]);
+    assertEquals(0, onMac());
+    assertEquals("one run asked of the system", 1, runsAsked().size());
+    android.app.job.JobInfo asked = runsAsked().get(0);
+    assertEquals("on Wi-Fi only", android.app.job.JobInfo.NETWORK_TYPE_UNMETERED, asked.getNetworkType());
+    assertTrue("kept across a restart of the phone", asked.isPersisted());
+    assertEquals(android.app.job.JobInfo.BACKOFF_POLICY_EXPONENTIAL, asked.getBackoffPolicy());
+    assertEquals(120000L, asked.getInitialBackoffMillis());
+
+    // The system's run meets the same full drive. Asking for another run from inside this
+    // one would have the system stop it and start again at once, round and round for as
+    // long as the drive is full. The run ends saying "come back", and the system waits.
+    c.getSystemService(android.app.job.JobScheduler.class).cancelAll();
+    int turnedAway = fake.turnedAway;
+    DeckJob run = systemRun();
+    assertTrue("the system is told to come back", org.robolectric.Shadows.shadowOf(run).getIsRescheduleNeeded());
+    assertEquals("and nothing more is asked of it meanwhile", 0, runsAsked().size());
+    assertEquals("the Deck was asked once in that run", turnedAway + 1, fake.turnedAway);
+    assertEquals(0, DeckJob.running);
+
+    // Room is made on the Deck. The run that comes back sends both and is done with.
+    fake.full = false;
+    DeckJob again = systemRun();
+    assertFalse("nothing left to come back for", org.robolectric.Shadows.shadowOf(again).getIsRescheduleNeeded());
+    assertEquals(2, onMac());
+    assertEquals(0, d.ridesWaiting());
+    assertEquals(2, d.ridesHome());
+    assertEquals(0, runsAsked().size());
+  }
+
+  @Test public void aRunTheSystemCutsShortComesBackAndItsLateEndingIsNotMistakenForTheNextOne() throws Exception {
+    Deck.usb = "127.0.0.1:1";           // away from home: nothing answers
+    seedRides(1);
+    Units.prefs(c).edit().putBoolean("deck_linked", true).apply();
+    Deck.start(c);
+    DeckJob run = org.robolectric.Robolectric.buildService(DeckJob.class).create().get();
+    assertTrue(run.onStartJob(null));
+    assertTrue(DeckJob.running != 0);
+    assertTrue("cut short, it asks to come back", run.onStopJob(null));
+    assertEquals(0, DeckJob.running);
+    // Its look for the Deck still ends, a moment later. That is no longer anyone's answer.
+    for (int i = 0; i < 40; i++) {
+      Thread.sleep(20);
+      ShadowLooper.idleMainLooper(100, TimeUnit.MILLISECONDS);
+    }
+    assertFalse("the stopped run does not answer the system a second time",
+        org.robolectric.Shadows.shadowOf(run).getIsJobFinished());
+  }
+
+  @Test public void moreRidesThanOneBatchHoldsAllGoHomeInOneGo() throws Exception {
+    fake = new FakeDeck(false);
+    Deck.usb = fake.address();
+    int rides = Deck.MAX_RIDES_A_RUN + 3;
+    seedRides(rides);
+    Deck d = Deck.start(c);
+
+    Object[] sent = offload(d);
+    assertEquals("one offload, not one for each batch: " + sent[1], true, sent[0]);
+    assertEquals(rides, onMac());
+    assertEquals(2 * rides, fake.stored.size());
+    assertEquals(0, d.ridesWaiting());
+    assertEquals("nothing left for the system to come back for", 0, runsAsked().size());
+    // Said once, for all of them, not once a batch.
+    android.app.Notification notice = org.robolectric.Shadows.shadowOf(
+        c.getSystemService(android.app.NotificationManager.class)).getNotification(SyncNotice.SENT);
+    assertNotNull("with the app off screen a notice is left", notice);
+    assertEquals(rides + " rides are home", notice.extras.getString(android.app.Notification.EXTRA_TITLE));
+    assertEquals("Every ride on this phone is on your Deck", notice.extras.getString(android.app.Notification.EXTRA_TEXT));
+  }
+
+  @Test public void ridesThatWentHomeOffScreenLeaveANoticeAndAreCountedUntilTheScreenSaysSo() throws Exception {
+    fake = new FakeDeck(false);
+    Deck.usb = fake.address();
+    seedRides(2);
+    Deck d = Deck.start(c);
+    assertEquals(0, d.takeArrivedAway());
+    assertEquals(true, offload(d)[0]);
+
+    android.app.NotificationManager nm = c.getSystemService(android.app.NotificationManager.class);
+    android.app.Notification notice = org.robolectric.Shadows.shadowOf(nm).getNotification(SyncNotice.SENT);
+    assertNotNull(notice);
+    assertEquals("2 rides are home", notice.extras.getString(android.app.Notification.EXTRA_TITLE));
+    assertEquals("quiet: it is news, not an alarm", android.app.NotificationManager.IMPORTANCE_LOW,
+        nm.getNotificationChannel(SyncNotice.CHANNEL).getImportance());
+    android.content.Intent open = org.robolectric.Shadows.shadowOf(notice.contentIntent).getSavedIntent();
+    assertEquals(RideActivity.class.getName(), open.getComponent().getClassName());
+    assertEquals("a tap opens the Deck screen", "deck", open.getStringExtra("open"));
+
+    // A third ride later the same day adds to the count: the notice is about everything
+    // that went since the rider last looked.
+    List<String> more = seedRides(3);
+    RideStore.setOnMac(c, more.get(0));   // seeding starts the list again: the first two are home already
+    RideStore.setOnMac(c, more.get(1));
+    assertEquals(1, d.ridesWaiting());
+    assertEquals(true, offload(d)[0]);
+    notice = org.robolectric.Shadows.shadowOf(nm).getNotification(SyncNotice.SENT);
+    assertEquals("3 rides are home", notice.extras.getString(android.app.Notification.EXTRA_TITLE));
+
+    // The screen takes the count to say it, and the notice comes down.
+    assertEquals(3, d.takeArrivedAway());
+    assertNull(org.robolectric.Shadows.shadowOf(nm).getNotification(SyncNotice.SENT));
+    assertEquals("said once", 0, d.takeArrivedAway());
+    assertTrue(d.lastSync() > 0);
+  }
+
+  @Test public void aPhoneThatShowsNoNoticesStillKeepsTheCountForTheScreen() throws Exception {
+    fake = new FakeDeck(false);
+    Deck.usb = fake.address();
+    seedRides(1);
+    android.app.NotificationManager nm = c.getSystemService(android.app.NotificationManager.class);
+    org.robolectric.Shadows.shadowOf(nm).setNotificationsEnabled(false);
+    try {
+      Deck d = Deck.start(c);
+      assertEquals(true, offload(d)[0]);
+      assertNull(org.robolectric.Shadows.shadowOf(nm).getNotification(SyncNotice.SENT));
+      assertEquals("1 ride sent to your Deck", org.robolectric.shadows.ShadowToast.getTextOfLatestToast());
+      assertEquals(1, d.takeArrivedAway());
+    } finally {
+      org.robolectric.Shadows.shadowOf(nm).setNotificationsEnabled(true);
+    }
+  }
+
+  /** Every network change the app has asked to hear about is told of this one. */
+  void networkChanges(boolean lost) {
+    android.net.ConnectivityManager cm = c.getSystemService(android.net.ConnectivityManager.class);
+    android.net.Network network = cm.getActiveNetwork();
+    for (android.net.ConnectivityManager.NetworkCallback heard
+        : new ArrayList<>(org.robolectric.Shadows.shadowOf(cm).getNetworkCallbacks())) {
+      if (lost) heard.onLost(network);
+      else heard.onCapabilitiesChanged(network, cm.getNetworkCapabilities(network));
+    }
+    // The link lets a new network settle for three seconds before it acts on it.
+    ShadowLooper.idleMainLooper(4, TimeUnit.SECONDS);
+  }
+
+  @Test public void aChangeOfNetworkWithRidesOwedAsksTheSystemForAFreshRun() throws Exception {
+    Deck.usb = "127.0.0.1:1";
+    FakeDeck.onWifi(c);
+    seedRides(1);
+    Deck d = Deck.start(c);
+    ShadowLooper.idleMainLooper(100, TimeUnit.MILLISECONDS);
+    assertEquals("a phone that has never been let in by a Deck asks for nothing", 0, runsAsked().size());
+    networkChanges(false);
+    assertEquals(0, runsAsked().size());
+
+    // Once it has a Deck, rides left on the phone from before get their run as the app starts.
+    Units.prefs(c).edit().putBoolean("deck_linked", true).apply();
+    d = Deck.start(c);
+    ShadowLooper.idleMainLooper(100, TimeUnit.MILLISECONDS);
+    assertEquals("asked for as the app starts", 1, runsAsked().size());
+
+    // Joining a network is a new chance of being home: the system is asked afresh, so a
+    // long wait built up by runs that failed elsewhere does not hold this one back.
+    c.getSystemService(android.app.job.JobScheduler.class).cancelAll();
+    networkChanges(false);
+    assertEquals("asked afresh on joining a network", 1, runsAsked().size());
+    c.getSystemService(android.app.job.JobScheduler.class).cancelAll();
+    networkChanges(true);
+    assertEquals("and on leaving one, ready for the next Wi-Fi", 1, runsAsked().size());
+
+    // With nothing owed, a change of network asks for nothing.
+    RideStore.setOnMac(c, RideStore.load(c).getJSONObject(0).getString("file"));
+    c.getSystemService(android.app.job.JobScheduler.class).cancelAll();
+    networkChanges(false);
+    assertEquals(0, runsAsked().size());
+    assertEquals(0, d.ridesWaiting());
+  }
+
+  /** Gives the test phone an address on its network, which is what a search starts from. */
+  void phoneAt(String address, int prefix) throws Exception {
+    android.net.ConnectivityManager cm = c.getSystemService(android.net.ConnectivityManager.class);
+    android.net.LinkProperties link = new android.net.LinkProperties();
+    android.net.LinkAddress own = android.net.LinkAddress.class
+        .getConstructor(InetAddress.class, int.class).newInstance(InetAddress.getByName(address), prefix);
+    link.setLinkAddresses(java.util.Collections.singletonList(own));
+    org.robolectric.Shadows.shadowOf(cm).setLinkProperties(cm.getActiveNetwork(), link);
+  }
+
+  @Test public void offScreenADeckThatMovedIsLookedForOnItsOwnNetworkAndNowhereElse() throws Exception {
+    fake = new FakeDeck(true);
+    fake.code = "424242";
+    Deck.usb = "127.0.0.1:1";
+    FakeDeck.onWifi(c);
+    phoneAt("127.0.0.57", 24);
+    final Deck d = Deck.start(c);
+    final Object[] looked = {null};
+    d.useAddress(fake.address(), (ok, message) -> looked[0] = ok);
+    until("the Deck to be found", () -> looked[0] != null);
+    final Object[] paired = {null};
+    d.pair("424242", (ok, message) -> paired[0] = ok);
+    until("pairing", () -> paired[0] != null && d.state() == Deck.LINKED);
+    final String key = fake.key;
+
+    // The Deck is handed a new address while the phone is out. Nothing is typed, and the app
+    // stays off screen: a ride saved on the way home still has to get in.
+    fake.stop();
+    final FakeDeck moved = new FakeDeck(true);
+    moved.key = key;
+    final int[] asked = {0};
+    Deck.neighbours = () -> {
+      asked[0]++;
+      return java.util.Arrays.asList(moved.address());
+    };
+    try {
+      d.refresh();
+      until("the old address to go quiet", () -> d.state() == Deck.NOT_FOUND);
+      List<String> names = seedRides(2);
+
+      // On some other network that happens to hold nothing at the old address, the
+      // neighbours are left alone.
+      phoneAt("10.9.8.7", 24);
+      Object[] elsewhere = offload(d);
+      assertEquals(false, elsewhere[0]);
+      assertEquals("a network the Deck was never on is not searched from a pocket", 0, asked[0]);
+
+      // Back on the Deck's own network, its neighbours are asked, once.
+      phoneAt("127.0.0.57", 24);
+      Object[] home = offload(d);
+      assertEquals("found where it now is, and the rides sent: " + home[1], true, home[0]);
+      assertEquals(1, asked[0]);
+      assertEquals(moved.address(), d.address());
+      assertEquals(2, onMac());
+      for (String name : names) assertTrue(name, moved.stored.containsKey(name));
+    } finally {
+      moved.stop();
+    }
+  }
+
+  @Test public void twoAddressesAreOnOneNetworkOnlyWhenTheirNetworkPartsMatch() {
+    assertTrue(DeckLink.sameNetwork("192.168.1.57", 24, "192.168.1.20:8791"));
+    assertTrue(DeckLink.sameNetwork("192.168.1.57", 24, "192.168.1.20"));
+    assertFalse(DeckLink.sameNetwork("192.168.1.57", 24, "192.168.2.20:8791"));
+    assertTrue("a wider home network", DeckLink.sameNetwork("192.168.1.57", 22, "192.168.2.20:8791"));
+    assertFalse(DeckLink.sameNetwork("192.168.1.57", 22, "192.168.4.20:8791"));
+    assertTrue(DeckLink.sameNetwork("10.0.0.5", 8, "10.200.3.4:8791"));
+    assertTrue("a prefix nobody gave counts as a home network of 254", DeckLink.sameNetwork("192.168.1.57", 0, "192.168.1.9:8791"));
+    assertFalse("a name is on no network this can speak for", DeckLink.sameNetwork("192.168.1.57", 24, "my-mac.local:8791"));
+    assertFalse(DeckLink.sameNetwork("192.168.1.57", 24, ""));
+    assertFalse(DeckLink.sameNetwork("192.168.1.57", 24, null));
+    assertFalse(DeckLink.sameNetwork("", 24, "192.168.1.20:8791"));
+    assertTrue("one address is its own network", DeckLink.sameNetwork("192.168.1.57", 32, "192.168.1.57:8791"));
+    assertFalse(DeckLink.sameNetwork("192.168.1.57", 32, "192.168.1.58:8791"));
+  }
+
+  // ---- The home phone: who it lets in, and what it says when a ride lands ------
+
+  @Test public void theHomePhoneKnowsItsRidingPhonesSaysWhenARideLandsAndCanTurnOneAway() throws Exception {
+    try (ServerSocket server = new ServerSocket(0, 8, InetAddress.getLoopbackAddress())) {
+      Thread receiver = new Thread(() -> {
+        try {
+          while (!server.isClosed()) PhoneDeckRequest.handle(c, server.accept());
+        } catch (IOException closed) { /* test finished */ }
+      });
+      receiver.setDaemon(true);
+      receiver.start();
+      String address = "127.0.0.1:" + server.getLocalPort();
+      assertTrue(PhoneDeck.phones(c).isEmpty());
+      long pairings = PhoneDeck.pairings();
+
+      DeckLink.Pairing pair = DeckLink.pair(address, PhoneDeck.newCode(), "Pixel 8");
+      assertTrue(pair.ok);
+      assertEquals("the screen showing the code can tell it was used", pairings + 1, PhoneDeck.pairings());
+      assertEquals("Pixel 8", PhoneDeck.lastPaired);
+      List<PhoneDeck.Phone> phones = PhoneDeck.phones(c);
+      assertEquals(1, phones.size());
+      PhoneDeck.Phone phone = phones.get(0);
+      assertEquals("named from the moment it is paired, before it has sent anything", "Pixel 8", phone.name);
+      assertTrue(phone.pairedAt > 0);
+      assertEquals("it has not come to send anything yet", 0L, phone.seenAt);
+      assertFalse("the key itself is not what it is filed under", phone.id.equals(pair.key));
+
+      // A ride comes in with nobody looking at the inbox: a quiet notice is left.
+      byte[] route = "<gpx/>".getBytes(StandardCharsets.UTF_8);
+      byte[] numbers = "{\"file\":\"ride_1.gpx\",\"start\":1795478000000}".getBytes(StandardCharsets.UTF_8);
+      List<DeckLink.Item> ride = java.util.Arrays.asList(
+          new DeckLink.Item("ride_1.gpx", route.length, 0, "ride", () -> new ByteArrayInputStream(route)),
+          new DeckLink.Item("ride_1.json", numbers.length, 0, "ride", () -> new ByteArrayInputStream(numbers)));
+      assertEquals(2, DeckLink.send(address, pair.key, "Pixel 8", ride).sentNow);
+      android.app.NotificationManager nm = c.getSystemService(android.app.NotificationManager.class);
+      android.app.Notification notice = org.robolectric.Shadows.shadowOf(nm).getNotification(SyncNotice.RECEIVED);
+      assertNotNull("a ride that lands unseen leaves a notice", notice);
+      assertEquals("1 new ride", notice.extras.getString(android.app.Notification.EXTRA_TITLE));
+      assertEquals("From Pixel 8. It is in the ride inbox", notice.extras.getString(android.app.Notification.EXTRA_TEXT));
+      assertTrue("coming to send is what counts as being here", PhoneDeck.phones(c).get(0).seenAt > 0);
+      List<DeckInbox.Ride> inbox = DeckInbox.load(c);
+      assertEquals(1, inbox.size());
+      assertEquals("each ride knows which phone it came from", phone.id, inbox.get(0).rider);
+
+      // With the inbox in front, the next ride needs no notice: the screen shows it.
+      nm.cancelAll();
+      PhoneDeck.watched = true;
+      byte[] numbers2 = "{\"file\":\"ride_2.gpx\",\"start\":1795479000000}".getBytes(StandardCharsets.UTF_8);
+      List<DeckLink.Item> second = java.util.Arrays.asList(
+          new DeckLink.Item("ride_2.gpx", route.length, 0, "ride", () -> new ByteArrayInputStream(route)),
+          new DeckLink.Item("ride_2.json", numbers2.length, 0, "ride", () -> new ByteArrayInputStream(numbers2)));
+      assertEquals(2, DeckLink.send(address, pair.key, "Pixel 8", second).sentNow);
+      assertNull(org.robolectric.Shadows.shadowOf(nm).getNotification(SyncNotice.RECEIVED));
+      PhoneDeck.watched = false;
+
+      // Turned away: its key stops working, the rides it sent stay, and it keeps its name.
+      PhoneDeck.unpair(c, phone.id);
+      assertTrue(PhoneDeck.phones(c).isEmpty());
+      assertEquals(DeckLink.UNPAIRED, DeckLink.probe(address, pair.key).result);
+      assertEquals("This phone is no longer paired with the Deck",
+          DeckLink.send(address, pair.key, "Pixel 8", ride).stopped);
+      assertEquals(2, DeckInbox.load(c).size());
+
+      // And taken back.
+      PhoneDeck.repair(c, phone.id);
+      assertEquals(DeckLink.HOME, DeckLink.probe(address, pair.key).result);
+      assertEquals("Pixel 8", PhoneDeck.phones(c).get(0).name);
+      assertEquals(pairings + 1, PhoneDeck.pairings());
     }
   }
 }

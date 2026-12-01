@@ -63,6 +63,8 @@ public class ScreensTest {
   BikeSimTest.FakeController ctl;
   BikeSimTest.FakeBms bms;
   FakeDeck fakeDeck;
+  /** A home phone's receiver on this machine: the real one, taking what a riding phone sends. */
+  java.net.ServerSocket homePhone;
 
   @Before public void setUp() throws Exception {
     c = RuntimeEnvironment.getApplication();
@@ -84,13 +86,31 @@ public class ScreensTest {
     inst.set(null, null);
     File[] rides = RideStore.dir(c).listFiles();
     if (rides != null) for (File f : rides) f.delete();
+    // The home phone's side starts clean too: nobody paired, nothing received, nothing said.
+    c.getSharedPreferences("home-deck", 0).edit().clear().apply();
+    wipe(c.getExternalFilesDir("Received rides"));
+    c.getSystemService(android.app.NotificationManager.class).cancelAll();
+    DeckJob.running = 0;
   }
 
-  @After public void tearDown() {
+  @After public void tearDown() throws Exception {
     if (controller != null) controller.pause().stop().destroy();
     Bike.links = BleLink::new;
     Deck.usb = DeckLink.USB;
     if (fakeDeck != null) fakeDeck.stop();
+    if (homePhone != null) homePhone.close();
+    PhoneDeck.running = false;
+    PhoneDeck.address = "";
+    PhoneDeck.watched = false;
+  }
+
+  static void wipe(File dir) {
+    File[] inside = dir == null ? null : dir.listFiles();
+    if (inside == null) return;
+    for (File f : inside) {
+      if (f.isDirectory()) wipe(f);
+      f.delete();
+    }
   }
 
   /** Real time for the background threads, and the main thread's queue along with it. */
@@ -326,7 +346,7 @@ public class ScreensTest {
     JSONObject state = new JSONObject().put("phoneDeck", true).put("uploads", true);
     screen.showState(state);
     screen.showState(state);
-    org.junit.Assert.assertNotNull(find(screen.status, android.widget.TextView.class, "HOME DECK LINKED"));
+    org.junit.Assert.assertNotNull(find(screen.status, android.widget.TextView.class, "LINKED"));
   }
 
   @Test public void drawerOpensBothToolsInsideMaxRidr() throws Exception {
@@ -477,6 +497,289 @@ public class ScreensTest {
     tap("Pair a riding phone");
     sweep("Home Deck pairing code");
     org.junit.Assert.assertTrue(c.getSharedPreferences("home-deck", 0).getBoolean("enabled", false));
+  }
+
+  /** Starts the home phone's own receiver here and returns where it answers. */
+  String homePhoneReceiver() throws Exception {
+    homePhone = new java.net.ServerSocket(0, 8, java.net.InetAddress.getLoopbackAddress());
+    final java.net.ServerSocket server = homePhone;
+    Thread receiver = new Thread(() -> {
+      try {
+        while (!server.isClosed()) PhoneDeckRequest.handle(c, server.accept());
+      } catch (java.io.IOException closed) { /* the test is over */ }
+    });
+    receiver.setDaemon(true);
+    receiver.start();
+    return "127.0.0.1:" + server.getLocalPort();
+  }
+
+  View shown(String words) {
+    return find(a.getWindow().getDecorView(), android.widget.TextView.class, words);
+  }
+
+  /** The phone's clock as the day really is, so "today at" reads the way a rider sees it. */
+  void asToday() {
+    android.os.SystemClock.setCurrentTimeMillis(System.currentTimeMillis());
+  }
+
+  /**
+   * The setup as it is sold: a riding phone and a home phone. Paired once with the code,
+   * and from then on the riding phone's Deck screen says where its rides stand, in its own
+   * words and in the home phone's.
+   */
+  @Test public void theRidingPhoneSaysWhereItsRidesStand() throws Exception {
+    asToday();
+    String home = homePhoneReceiver();
+    Deck.usb = "127.0.0.1:1";           // no cable
+    FakeDeck.onWifi(c);
+    Units.prefs(c).edit().putString("deck_host", home).apply();
+    seedRides();
+    start();
+    await("the home phone to be found", () -> Deck.get(c).state() == Deck.FOUND);
+    a.editDeckConnection();
+    idle(400);
+    find(Sheet.current(), android.widget.EditText.class, null).setText(PhoneDeck.newCode());
+    await("pairing", () -> Deck.get(c).state() == Deck.LINKED);
+    await("the rides to go home", () -> Deck.get(c).ridesWaiting() == 0);
+    org.junit.Assert.assertEquals(3, DeckInbox.load(c).size());
+    org.junit.Assert.assertEquals("the home phone knows it by name from the moment it paired",
+        android.os.Build.MODEL, PhoneDeck.phones(c).get(0).name);
+    org.junit.Assert.assertEquals("rides go home from a pocket, so the phone is asked to allow the notice that says so",
+        android.Manifest.permission.POST_NOTIFICATIONS,
+        Shadows.shadowOf(a).getLastRequestedPermission().requestedPermissions[0]);
+    panel("deck").open();
+    await("the Deck screen to hear from the home phone", () -> shown("Holds 3 rides from this phone.") != null);
+    org.junit.Assert.assertNotNull(find(((DeckView) panel("deck")).status, android.widget.TextView.class, "LINKED"));
+    org.junit.Assert.assertNotNull(shown("Every ride is home"));
+    org.junit.Assert.assertNotNull("how many are home, and when the last went",
+        shown("3 rides on your Deck. Last sent " + DeckView.when(c, Deck.get(c).lastSync()) + "."));
+    org.junit.Assert.assertTrue("said the way a rider reads it",
+        DeckView.when(c, Deck.get(c).lastSync()).startsWith("today at "));
+    org.junit.Assert.assertNull("nothing to press when nothing is waiting", shown("SYNC NOW"));
+    org.junit.Assert.assertNotNull("the home phone by its own name", shown(android.os.Build.MODEL));
+    org.junit.Assert.assertNull("both ends agree: nothing to put right", shown("SEND THEM AGAIN"));
+    sweep("riding phone, every ride home");
+
+    // Out on a ride, away from home: what is waiting, and that it will go by itself. Being
+    // away is where a riding phone lives, so it is not reported as something gone wrong.
+    homePhone.close();
+    Deck.get(c).refresh();
+    await("home to go out of reach", () -> Deck.get(c).state() == Deck.NOT_FOUND);
+    seedRides();                        // three rides recorded since
+    ((DeckView) panel("deck")).restart();
+    idle(400);
+    org.junit.Assert.assertNotNull(shown("3 rides waiting"));
+    org.junit.Assert.assertNotNull(shown("They go by themselves the next time this phone is on your Deck's Wi-Fi."));
+    org.junit.Assert.assertNull("not an error", find(((DeckView) panel("deck")).status, android.widget.TextView.class, "NOT FOUND"));
+    org.junit.Assert.assertNotNull(shown("Deck connection"));
+    org.junit.Assert.assertNull("a phone that has a Deck is not asked which kind of phone it is again",
+        shown("Connect to my Deck"));
+    sweep("riding phone, rides waiting away from home");
+    tap("SYNC NOW");
+    await("the try to end", () -> shown("Your Deck is not in reach") != null);
+    tap("Deck connection");
+    idle(400);
+    org.junit.Assert.assertNotNull("the ways to find it are one tap away", Sheet.current());
+  }
+
+  /**
+   * A home phone that holds fewer rides than the riding phone has sent has lost some: a new
+   * home phone, or one that was wiped. Both phones say so, and one tap sends them again.
+   */
+  @Test public void aHomePhoneThatHasLostRidesIsSentThemAgain() throws Exception {
+    asToday();
+    String home = homePhoneReceiver();
+    Deck.usb = "127.0.0.1:1";
+    FakeDeck.onWifi(c);
+    Units.prefs(c).edit().putString("deck_host", home).putBoolean("deck_linked", true).apply();
+    seedRides();
+    // Sent to the Deck this phone had before: marked as home, and not on the new one.
+    JSONArray before = RideStore.load(c);
+    for (int i = 0; i < before.length(); i++) RideStore.setOnMac(c, before.getJSONObject(i).getString("file"));
+    start();
+    await("the home phone to be found", () -> Deck.get(c).state() == Deck.FOUND);
+    a.editDeckConnection();
+    idle(400);
+    find(Sheet.current(), android.widget.EditText.class, null).setText(PhoneDeck.newCode());
+    await("pairing", () -> Deck.get(c).state() == Deck.LINKED);
+    panel("deck").open();
+    await("the home phone to say what it holds", () -> shown("Holds no rides from this phone yet.") != null);
+    await("the two counts to be compared", () -> shown("3 rides are missing at home") != null);
+    org.junit.Assert.assertNull("it does not also claim they are home", shown("Every ride is home"));
+    android.widget.TextView why = (android.widget.TextView) shown("This phone has sent 3 rides. Your home Deck holds none of them.");
+    org.junit.Assert.assertNotNull(why);
+    org.junit.Assert.assertEquals(Ui.WARN, why.getCurrentTextColor());
+    org.junit.Assert.assertEquals(0, DeckInbox.load(c).size());
+    sweep("riding phone, the home phone has lost rides");
+
+    tap("SEND THEM AGAIN");
+    await("the rides to reach the new home phone", () -> DeckInbox.load(c).size() == 3);
+    await("both ends to agree", () -> shown("Holds 3 rides from this phone.") != null);
+    await("the card to say so", () -> shown("Every ride is home") != null);
+    org.junit.Assert.assertNull(shown("SEND THEM AGAIN"));
+    org.junit.Assert.assertNull(shown("3 rides are missing at home"));
+    sweep("riding phone, sent again and both ends agree");
+    org.junit.Assert.assertEquals(0, Deck.get(c).ridesWaiting());
+    org.junit.Assert.assertEquals(3, Deck.get(c).ridesHome());
+
+    // Asked for again by hand, nothing travels twice: the home phone says it has them.
+    int held = PhoneDeckRequest.ridesFrom(c, PhoneDeck.phones(c).get(0).id);
+    a.editDeckConnection();
+    idle(400);
+    tap("Send every ride again");
+    await("the marks to come back", () -> Deck.get(c).ridesHome() == 3 && !Deck.get(c).sending());
+    org.junit.Assert.assertEquals(held, PhoneDeckRequest.ridesFrom(c, PhoneDeck.phones(c).get(0).id));
+    org.junit.Assert.assertEquals("each ride is in the inbox once", 3, DeckInbox.load(c).size());
+  }
+
+  /** A Deck that cannot take a ride says why, and the card repeats it until it is put right. */
+  @Test public void aRideTheDeckCannotTakeSaysWhyOnTheSyncCard() throws Exception {
+    fakeDeck = new FakeDeck(false);
+    fakeDeck.full = true;
+    Deck.usb = fakeDeck.address();
+    seedRides();
+    start();
+    await("the try to fail", () -> !Deck.get(c).problem().isEmpty());
+    panel("deck").open();
+    await("the card to say why", () -> shown("The offload drive is full.") != null);
+    org.junit.Assert.assertNotNull(shown("3 rides waiting"));
+    org.junit.Assert.assertEquals("the reason is in the colour that means look at this", Ui.WARN,
+        ((android.widget.TextView) shown("The offload drive is full.")).getCurrentTextColor());
+    sweep("sync card, the Deck cannot take a ride");
+
+    fakeDeck.full = false;
+    tap("SYNC NOW");
+    await("the rides to go home", () -> Deck.get(c).ridesWaiting() == 0);
+    await("the card to say so", () -> shown("Every ride is home") != null);
+    org.junit.Assert.assertNull(shown("The offload drive is full."));
+    sweep("sync card, put right");
+  }
+
+  /** Rides that went home with the phone in a pocket are said the next time the home screen shows. */
+  @Test public void ridesThatWentHomeWhileAwayAreSaidOnTheHomeScreen() throws Exception {
+    Units.prefs(c).edit().putInt("deck_unseen", 2).apply();
+    SyncNotice.ridesHome(c, 2, 0);
+    android.app.NotificationManager nm = c.getSystemService(android.app.NotificationManager.class);
+    org.junit.Assert.assertNotNull(Shadows.shadowOf(nm).getNotification(SyncNotice.SENT));
+    start();
+    idle(400);
+    org.junit.Assert.assertNotNull(shown("2 rides went home while you were away"));
+    org.junit.Assert.assertNull("the notice left for it is taken down",
+        Shadows.shadowOf(nm).getNotification(SyncNotice.SENT));
+    drawAt(393, 851, "rides went home while away", true);
+    tap("VIEW");
+    idle(400);
+    org.junit.Assert.assertTrue("the message leads to where the rides stand", panel("deck").isOpen());
+    panel("deck").close();
+    idle(400);
+    // Said once: coming back to the home screen does not say it again.
+    controller.pause();
+    controller.resume();
+    idle(400);
+    org.junit.Assert.assertNull(shown("2 rides went home while you were away"));
+    org.junit.Assert.assertEquals(0, Deck.get(c).takeArrivedAway());
+  }
+
+  /** The home phone from nothing: what to do first, the pairing said by name, and who is let in. */
+  @Test public void theHomePhoneSaysWhoIsPairedAndConfirmsANewPairing() throws Exception {
+    asToday();
+    start();
+    panel("deck").open();
+    tap("Make this phone my Deck");
+    // Robolectric records the foreground-service request without running Android's Wi-Fi service.
+    PhoneDeck.running = true;
+    PhoneDeck.address = "192.168.1.8:8791";
+    final DeckView deck = (DeckView) panel("deck");
+    deck.restart();
+    await("the receiver screen", () -> shown("Pair your riding phone") != null);
+    org.junit.Assert.assertEquals("a ride that lands unseen is told with a notice, so the phone is asked to allow them",
+        android.Manifest.permission.POST_NOTIFICATIONS,
+        Shadows.shadowOf(a).getLastRequestedPermission().requestedPermissions[0]);
+    org.junit.Assert.assertNull("nothing paired, nothing received: no empty inbox to read past", shown("RIDE INBOX  ·  0"));
+    org.junit.Assert.assertNotNull("this phone may put the receiver to sleep", shown("KEEP IT LISTENING"));
+    sweep("home Deck, nothing paired yet");
+
+    // Letting it run in the background is the phone's own question to answer.
+    tap("ALLOW");
+    android.content.Intent asked = Shadows.shadowOf(a).getNextStartedActivity();
+    org.junit.Assert.assertEquals(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, asked.getAction());
+    org.junit.Assert.assertEquals("package:" + c.getPackageName(), asked.getDataString());
+    Shadows.shadowOf(c.getSystemService(android.os.PowerManager.class))
+        .setIgnoringBatteryOptimizations(c.getPackageName(), true);
+    deck.restart();
+    await("the receiver screen again", () -> shown("Pair your riding phone") != null);
+    org.junit.Assert.assertNull("once allowed it is not asked again", shown("KEEP IT LISTENING"));
+
+    // The code is used on the riding phone: the sheet goes and the pairing is said by name.
+    tap("PAIR A RIDING PHONE");
+    org.junit.Assert.assertNotNull(Sheet.current());
+    org.junit.Assert.assertTrue(PhoneDeck.pair(c, "rider-1", "Pixel 8"));
+    await("the code sheet to go", () -> Sheet.current() == null);
+    await("the pairing to be said", () -> shown("Paired with Pixel 8. Its rides will arrive here by themselves") != null);
+    View said = (View) shown("Paired with Pixel 8. Its rides will arrive here by themselves").getParent();
+    org.junit.Assert.assertTrue("along the foot of the screen, not over its header",
+        said.getTop() > a.getWindow().getDecorView().getHeight() / 2);
+    org.junit.Assert.assertNull("nothing received yet: no empty inbox to read past", shown("RIDE INBOX  ·  0"));
+    org.junit.Assert.assertNotNull(shown("Listening for Pixel 8"));
+    org.junit.Assert.assertNotNull(shown("RIDING PHONES  ·  1"));
+    org.junit.Assert.assertNotNull(shown("No rides from it yet"));
+    org.junit.Assert.assertNull("with a phone paired, adding another is no longer the main thing", shown("PAIR A RIDING PHONE"));
+    sweep("home Deck, just paired");
+  }
+
+  @Test public void theHomePhoneCanTurnARidingPhoneAwayAndTakeThatBack() throws Exception {
+    asToday();
+    File root = new File(c.getExternalFilesDir("Received rides"), "rider-1");
+    String route = "<gpx><trk><trkseg><trkpt lat='40.51' lon='-111.65'/><trkpt lat='40.52' lon='-111.64'/>"
+        + "<trkpt lat='40.54' lon='-111.64'/></trkseg></trk></gpx>";
+    long today = System.currentTimeMillis();
+    for (int i = 0; i < 2; i++) {
+      writeReceived(root, "ride_" + i + ".gpx", route);
+      writeReceived(root, "ride_" + i + ".json", new JSONObject().put("file", "ride_" + i + ".gpx")
+          .put("bikeName", "XE Pro R").put("start", today - (i + 1) * 3600000L).put("distanceM", 9650 + i * 1000)
+          .put("movingMs", 1490000).put("elapsedMs", 1620000).toString());
+    }
+    org.junit.Assert.assertTrue(PhoneDeck.pair(c, "rider-1", "Pixel 8"));
+    org.junit.Assert.assertTrue(PhoneDeck.pair(c, "rider-2", "Galaxy S23"));
+    c.getSharedPreferences("home-deck", 0).edit().putLong("seen-rider-1", today - 1500000L)
+        .putLong("last-ride-at", today - 1500000L).apply();
+    Shadows.shadowOf(c.getSystemService(android.os.PowerManager.class))
+        .setIgnoringBatteryOptimizations(c.getPackageName(), true);
+    start();
+    panel("deck").open();
+    tap("Make this phone my Deck");
+    PhoneDeck.running = true;
+    PhoneDeck.address = "192.168.1.8:8791";
+    final DeckView deck = (DeckView) panel("deck");
+    deck.restart();
+    await("both rides in the inbox", () -> shown("RIDE INBOX  ·  2") != null);
+    org.junit.Assert.assertNotNull(shown("2 rides home"));
+    org.junit.Assert.assertNotNull(shown("RIDING PHONES  ·  2"));
+    String here = "2 rides  ·  last sync " + DeckView.when(c, today - 1500000L);
+    org.junit.Assert.assertNotNull("what each phone has sent, and when it was last here", shown(here));
+    org.junit.Assert.assertNotNull(shown("No rides from it yet"));
+    sweep("home Deck, two riding phones");
+
+    tap("Pixel 8");
+    idle(400);
+    sweep("home Deck, one riding phone");
+    tap("Remove this phone");
+    idle(400);
+    org.junit.Assert.assertNull("its key no longer works", shown(here));
+    org.junit.Assert.assertNotNull(shown("RIDING PHONES  ·  1"));
+    org.junit.Assert.assertNotNull("the rides it sent stay", shown("RIDE INBOX  ·  2"));
+    org.junit.Assert.assertNotNull(shown("Pixel 8 can no longer send rides here"));
+    org.junit.Assert.assertEquals(1, PhoneDeck.phones(c).size());
+    // The picture only: the message stays a few seconds, and UNDO has to be pressed while it does.
+    drawAt(393, 851, "home Deck, a riding phone turned away", true);
+    tap("UNDO");
+    idle(400);
+    org.junit.Assert.assertNotNull("taken back", shown(here));
+    org.junit.Assert.assertEquals(2, PhoneDeck.phones(c).size());
+    sweep("home Deck, the riding phone taken back");
+    tap("Pair another phone");
+    idle(400);
+    org.junit.Assert.assertNotNull("a code for the next phone", Sheet.current());
   }
 
   /** The Deck link at each step: found and wanting its code, then paired and showing the desk. */

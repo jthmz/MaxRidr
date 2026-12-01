@@ -118,6 +118,7 @@ public final class RideActivity extends Activity
     /** This time in front belongs to something else: a launch that named a screen, or a crash to tell of. */
     private boolean spokenFor;
     private final Runnable greet = this::greet;
+    private final Runnable wentHome = this::sayWhatWentHome;
 
     private AppDrawer drawer;
     private RidesPanel rides;
@@ -310,6 +311,8 @@ public final class RideActivity extends Activity
         // window: a sheet put up before that is not counted as showing, and
         // the first thing to ask after it would lose track of it.
         frame.post(greet);
+        // After the greeting, so a sheet it puts up is seen and this waits its turn.
+        frame.post(wentHome);
     }
 
     @Override
@@ -317,6 +320,7 @@ public final class RideActivity extends Activity
         super.onPause();
         handler.removeCallbacks(tick);
         frame.removeCallbacks(greet);
+        frame.removeCallbacks(wentHome);
         resumed = false;
         spokenFor = false;
         updateDial();
@@ -414,6 +418,15 @@ public final class RideActivity extends Activity
     }
 
     @Override
+    public void allowNotices() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFY);
+        }
+    }
+
+    @Override
     public void showFullDeck() {
         fullDeck.open();
     }
@@ -474,6 +487,20 @@ public final class RideActivity extends Activity
         greeting = null;
         // A Deck that turned up meanwhile was held back so as not to be lost under the sheet.
         offerDeck();
+        sayWhatWentHome();
+    }
+
+    /**
+     * Rides that went home while the app was off screen are said the next time
+     * it is in front, where the rider is looking. Under the welcome or a sheet
+     * it would go unseen, so it waits for them to go.
+     */
+    private void sayWhatWentHome() {
+        if (!resumed || greetingUp() || Sheet.current() != null) return;
+        int rides = Deck.get(this).takeArrivedAway();
+        if (rides == 0) return;
+        say(rides == 1 ? "1 ride went home while you were away"
+                : rides + " rides went home while you were away", "VIEW", deck::open);
     }
 
     /** A walk round the dashboard, one part at a time. */
@@ -503,8 +530,9 @@ public final class RideActivity extends Activity
                 .stop(dock, "Everything else",
                         "Apps is every app on the phone, and swiping up opens it too. Rides is"
                                 + " your ride history. Copilot answers questions, typed or"
-                                + " spoken. Deck shows your desk dashboard, if you have a"
-                                + " MAXAPACITY Deck.")
+                                + " spoken. Deck sends your rides home by themselves, to a"
+                                + " spare phone you leave there or to a MAXAPACITY Deck on a"
+                                + " Mac.")
                 .stop(gear, "Settings",
                         "Strava, the crash alert, units and updates are in here. So is this"
                                 + " tour, whenever you want it again.")
@@ -629,6 +657,12 @@ public final class RideActivity extends Activity
         }
         sheet.item(Icons.MONITOR, "Make this phone my Deck", "Receive rides here on home Wi-Fi.",
                 false, deck::startReceiver);
+        if (d.uploads() && d.ridesHome() > 0) {
+            sheet.item(Icons.REFRESH_CW, "Send every ride again",
+                    "For a Deck that has lost some. Rides it still holds are not sent twice", false,
+                    () -> d.sendAllAgain((ok, message) -> say(ok ? "Every ride is home"
+                            : message == null ? "The Deck went out of reach" : message)));
+        }
         sheet.item(Icons.INFO, "Link report", "What this phone sees, to share if you need help",
                 false, this::deckReportSheet);
         // The cable needs no pairing, so there is nothing to forget.
@@ -690,8 +724,13 @@ public final class RideActivity extends Activity
                 return;
             }
             Deck.get(this).pair(digits, (ok, message) -> {
-                if (ok) say(message);
-                else say(message, "RETRY", this::editDeckConnection);
+                if (ok) {
+                    say(message);
+                    // Rides go home with the phone in a pocket: let it say when they have.
+                    allowNotices();
+                } else {
+                    say(message, "RETRY", this::editDeckConnection);
+                }
             });
         };
         final Sheet sheet = new Sheet(frame, "Deck found",
@@ -772,8 +811,12 @@ public final class RideActivity extends Activity
                 deckCodeSheet();
             } else {
                 Deck.get(this).pair(code, (paired, said) -> {
-                    if (paired) say(said);
-                    else say(said, "RETRY", this::editDeckConnection);
+                    if (paired) {
+                        say(said);
+                        allowNotices();
+                    } else {
+                        say(said, "RETRY", this::editDeckConnection);
+                    }
                 });
             }
         });

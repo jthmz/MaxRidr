@@ -17,10 +17,13 @@ final class DeckInbox {
         final JSONObject stats;
         final File route;
         final String source;
-        Ride(JSONObject stats, File route, String source) {
+        /** The riding phone it came from, as {@link PhoneDeck.Phone#id}. */
+        final String rider;
+        Ride(JSONObject stats, File route, String source, String rider) {
             this.stats = stats;
             this.route = route;
             this.source = source;
+            this.rider = rider;
         }
     }
 
@@ -53,11 +56,24 @@ final class DeckInbox {
                             StandardCharsets.UTF_8));
                     if (!route.getName().equals(stats.optString("file")) || stats.optLong("start") <= 0) continue;
                     String device = prefs.getString("device-" + rider.getName(), "Riding phone");
-                    rides.add(new Ride(stats, route, stats.optString("bikeName", device)));
+                    rides.add(new Ride(stats, route, stats.optString("bikeName", device), rider.getName()));
                 } catch (IOException | JSONException ignored) { /* Incomplete or unrelated sidecar. */ }
             }
         }
         rides.sort((a,b) -> Long.compare(b.stats.optLong("start"), a.stats.optLong("start")));
-        return rides;
+        // A phone that was paired again sends under a new key, into a new folder. A ride it
+        // sends a second time is the same ride: same name, same start, the same track to the
+        // byte count. It is shown once, as the copy from a phone that is still let in.
+        Map<String, Ride> first = new LinkedHashMap<>();
+        for (Ride ride : rides) {
+            String same = ride.route.getName() + "/" + ride.stats.optLong("start") + "/"
+                    + ride.route.length();
+            Ride kept = first.get(same);
+            if (kept == null || (!prefs.getBoolean("paired-" + kept.rider, false)
+                    && prefs.getBoolean("paired-" + ride.rider, false))) {
+                first.put(same, ride);
+            }
+        }
+        return new ArrayList<>(first.values());
     }
 }

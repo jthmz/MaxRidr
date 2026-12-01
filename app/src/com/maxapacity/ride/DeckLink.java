@@ -174,6 +174,24 @@ final class DeckLink {
     }
 
     /**
+     * Whether an address such as "192.168.1.20:8791" lies on the network of a
+     * phone at {@code own} with that prefix. A name, or anything that is not
+     * an IPv4 address, is on no network this can speak for.
+     */
+    static boolean sameNetwork(String own, int prefix, String address) {
+        int[] o = ipv4(own);
+        int colon = address == null ? -1 : address.lastIndexOf(':');
+        int[] a = ipv4(colon < 0 ? address : address.substring(0, colon));
+        if (o == null || a == null) return false;
+        int mask = -1 << (32 - (prefix < 1 || prefix > 32 ? 24 : prefix));
+        return (packed(o) & mask) == (packed(a) & mask);
+    }
+
+    private static int packed(int[] a) {
+        return (a[0] << 24) | (a[1] << 16) | (a[2] << 8) | a[3];
+    }
+
+    /**
      * Asks many addresses at once whether a Deck lives there, and returns the
      * ones that do. No key is sent: whatever else is on the network is not
      * handed this phone's key, and a Deck says what it is without one.
