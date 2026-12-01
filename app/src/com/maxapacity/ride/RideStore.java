@@ -51,7 +51,21 @@ final class RideStore {
         }
     }
 
+    /** Goes up each time the list of rides is written. */
+    private static int saves;
+
+    /**
+     * A number that changes whenever the list of rides has been written, by
+     * the app or by anything else, so a count made from the list can be kept
+     * until it has.
+     */
+    static long stamp(Context c) {
+        File f = indexFile(c);
+        return (saves * 1000003L) ^ (f.lastModified() * 31 + f.length());
+    }
+
     private static void save(Context c, JSONArray rides) {
+        saves++;
         File f = indexFile(c);
         File tmp = new File(f.getPath() + ".tmp");
         try {

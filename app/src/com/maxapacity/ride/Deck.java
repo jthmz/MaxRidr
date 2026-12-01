@@ -144,6 +144,9 @@ final class Deck {
     private boolean sending;
     /** When rides were last sent. Far in the past until they have been, so the first look sends. */
     private long lastSendAt = NEVER;
+    /** How many rides are waiting and how many are home, as of {@link #countedAt}. */
+    private int[] counted;
+    private long countedAt;
     /** Rides that reached the Deck, and files that travelled, since this send began. */
     private int arrivedThisSend;
     private int travelledThisSend;
@@ -250,23 +253,32 @@ final class Deck {
 
     /** How many rides are still only on this phone. */
     int ridesWaiting() {
-        int count = 0;
-        JSONArray rides = RideStore.load(app);
-        for (int i = 0; i < rides.length(); i++) {
-            if (waiting(rides.optJSONObject(i))) count++;
-        }
-        return count;
+        return counts()[0];
     }
 
     /** How many rides on this phone are on the Deck too. */
     int ridesHome() {
-        int count = 0;
+        return counts()[1];
+    }
+
+    /**
+     * {waiting, home}. The screens ask every time they draw, so the list of
+     * rides is read again only once it has been written since the last count.
+     */
+    private int[] counts() {
+        long stamp = RideStore.stamp(app);
+        if (counted != null && stamp == countedAt) return counted;
+        int waiting = 0;
+        int home = 0;
         JSONArray rides = RideStore.load(app);
         for (int i = 0; i < rides.length(); i++) {
             JSONObject r = rides.optJSONObject(i);
-            if (r != null && RideStore.ON_MAC.equals(r.optString("deck"))) count++;
+            if (waiting(r)) waiting++;
+            else if (r != null && RideStore.ON_MAC.equals(r.optString("deck"))) home++;
         }
-        return count;
+        counted = new int[] {waiting, home};
+        countedAt = stamp;
+        return counted;
     }
 
     /** This phone has been let in by a Deck and still holds rides that Deck does not. */
