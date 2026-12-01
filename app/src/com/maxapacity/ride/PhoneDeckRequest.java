@@ -89,21 +89,31 @@ final class PhoneDeckRequest {
                 JSONObject result = new JSONObject().put("ok", true);
                 String token = headers.getOrDefault("x-deck-token", "");
                 if (route.equals("POST /api/pair")) {
-                    if (PhoneDeck.acceptCode(json(input, size).optString("code"))) {
+                    JSONObject asked = json(input, size);
+                    if (PhoneDeck.acceptCode(asked.optString("code"))) {
                         String key = UUID.randomUUID().toString();
-                        if (!prefs.edit().putBoolean("paired-" + tokenId(key), true).commit()) throw new IOException();
+                        if (!PhoneDeck.pair(context, tokenId(key), asked.optString("name"))) throw new IOException();
                         result.put("key", key);
                     } else result.put("ok", false).put("why", "wrong");
                 } else if (!prefs.getBoolean("paired-" + tokenId(token), false)) {
                     reply(output, 401, new JSONObject().put("error", "Pair with this Deck"));
                     return;
                 } else if (route.equals("GET /api/state")) {
-                    result.put("uploads", true).put("phoneDeck", true);
+                    // What this Deck is called and what it holds from the phone asking, so
+                    // the riding phone can show the home end of the link in its own words.
+                    String model = android.os.Build.MODEL == null ? "" : android.os.Build.MODEL.trim();
+                    result.put("uploads", true).put("phoneDeck", true)
+                            .put("name", model.isEmpty() ? "Home phone" : model)
+                            .put("rides", ridesFrom(context, tokenId(token)));
                 } else if (route.equals("POST /api/upload/check")) {
                     JSONObject manifest = json(input, size);
                     String device = manifest.optString("device").trim();
-                    if (!device.isEmpty()) prefs.edit().putString("device-" + tokenId(token),
-                            device.substring(0, Math.min(80, device.length()))).apply();
+                    // Coming to ask what is wanted is what counts as this phone being here.
+                    SharedPreferences.Editor here = prefs.edit()
+                            .putLong("seen-" + tokenId(token), System.currentTimeMillis());
+                    if (!device.isEmpty()) here.putString("device-" + tokenId(token),
+                            device.substring(0, Math.min(80, device.length())));
+                    here.apply();
                     JSONArray files = manifest.getJSONArray("files");
                     Map<String, File> offered = new HashMap<>();
                     JSONArray have = new JSONArray(), need = new JSONArray();
@@ -135,6 +145,13 @@ final class PhoneDeckRequest {
                                 File companion = companions == null ? null : companions.get(target);
                                 if (companion != null && companion.isFile()) {
                                     update.putLong("last-ride-at", System.currentTimeMillis());
+                                    // A whole ride is in. With nobody looking at the inbox, a notice is left.
+                                    if (!PhoneDeck.watched) {
+                                        int unseen = prefs.getInt("unseen", 0) + 1;
+                                        update.putInt("unseen", unseen);
+                                        SyncNotice.ridesReceived(context, unseen,
+                                                prefs.getString("device-" + rider, "your riding phone"));
+                                    }
                                     companions.remove(companion);
                                     companions.remove(target);
                                     if (companions.isEmpty()) { batches.remove(rider); totals.remove(rider); }
@@ -157,6 +174,35 @@ final class PhoneDeckRequest {
                 reply(output, 400, new JSONObject().put("ok", false).put("why", "Could not receive request"));
             }
         } catch (Exception disconnected) { /* The sender retries incomplete transfers. */ }
+    }
+
+    /** Rider to {the revision it was counted at, how many whole rides it has here}. */
+    private static final Map<String, long[]> counted = new HashMap<>();
+
+    /**
+     * How many whole rides this Deck holds from one riding phone: a track with
+     * its numbers beside it. Counted again only once something new has come in.
+     */
+    static synchronized int ridesFrom(Context c, String rider) {
+        long now = revision.get();
+        long[] known = counted.get(rider);
+        if (known != null && known[0] == now) return (int) known[1];
+        Set<String> names = new HashSet<>();
+        File root = c.getExternalFilesDir("Received rides");
+        File[] sizes = root == null ? null : new File(root, rider).listFiles(File::isDirectory);
+        if (sizes != null) {
+            for (File size : sizes) {
+                String[] inside = size.list();
+                if (inside != null) names.addAll(Arrays.asList(inside));
+            }
+        }
+        int rides = 0;
+        for (String name : names) {
+            if (name.endsWith(".json") && names.contains(
+                    name.substring(0, name.length() - 5) + ".gpx")) rides++;
+        }
+        counted.put(rider, new long[] {now, rides});
+        return rides;
     }
 
     private static String tokenId(String token) {

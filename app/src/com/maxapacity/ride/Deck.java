@@ -80,6 +80,10 @@ final class Deck {
     private static final String PREF_LAST = "deck_last";
     /** Set once this phone has been let in, so rides are only queued for people with a Deck. */
     private static final String PREF_LINKED = "deck_linked";
+    /** When a ride last reached the Deck. */
+    private static final String PREF_SYNCED = "deck_last_sync";
+    /** Rides that went home with the app off screen and have not been mentioned on it yet. */
+    private static final String PREF_UNSEEN = "deck_unseen";
 
     private static final String SERVICE = "_maxdeck._tcp";
     private static final long LISTEN_MS = 6000;
@@ -90,7 +94,8 @@ final class Deck {
     private static final int RESOLVE_TRIES = 3;
     private static final int MAX_NOTES = 80;
     private static final long SEND_GAP_MS = 20000;
-    private static final int MAX_RIDES_A_RUN = 100;
+    /** More than this many are sent a batch at a time, one straight after the other. */
+    static final int MAX_RIDES_A_RUN = 100;
 
     /** Where the Deck answers down a USB cable. Tests point this at a stand-in. */
     static String usb = DeckLink.USB;
@@ -101,9 +106,15 @@ final class Deck {
 
     /** Called once as the process starts. */
     static Deck start(Context c) {
-        instance = new Deck(c.getApplicationContext());
-        instance.watchNetwork();
-        return instance;
+        final Deck d = new Deck(c.getApplicationContext());
+        instance = d;
+        d.watchNetwork();
+        // Rides an earlier run of the app left on the phone still get their trip home, even
+        // if the system no longer holds the run that was asked for them.
+        d.main.post(() -> {
+            if (d.owed()) DeckJob.ensure(d.app);
+        });
+        return d;
     }
 
     static Deck get(Context c) {
@@ -118,6 +129,8 @@ final class Deck {
     private final ExecutorService searchIo = Executors.newSingleThreadExecutor();
     private final List<Listener> listeners = new ArrayList<>();
     private final List<Runnable> afterLook = new ArrayList<>();
+    /** Run once the network has been asked and the look that follows is in. */
+    private final List<Runnable> afterSearch = new ArrayList<>();
     private final List<Done> afterSend = new ArrayList<>();
 
     private int state = LOOKING;
@@ -129,7 +142,14 @@ final class Deck {
     private boolean looking;
     private boolean lookAgain;
     private boolean sending;
-    private long lastSendAt;
+    /** When rides were last sent. Far in the past until they have been, so the first look sends. */
+    private long lastSendAt = NEVER;
+    /** How many rides are waiting and how many are home, as of {@link #countedAt}. */
+    private int[] counted;
+    private long countedAt;
+    /** Rides that reached the Deck, and files that travelled, since this send began. */
+    private int arrivedThisSend;
+    private int travelledThisSend;
     private volatile String progress = "";
     private String lastProblem = "";
     private String problem = "";
@@ -222,30 +242,78 @@ final class Deck {
         return shut;
     }
 
+    /** A ride that still has to go home: not marked as sent, and its track is here to send. */
+    private boolean waiting(JSONObject r) {
+        if (r == null || RideStore.ON_MAC.equals(r.optString("deck"))) return false;
+        String file = r.optString("file");
+        if (file.isEmpty()) return false;
+        File gpx = new File(RideStore.dir(app), file);
+        return gpx.isFile() && gpx.length() > 0;
+    }
+
     /** How many rides are still only on this phone. */
     int ridesWaiting() {
-        int count = 0;
+        return counts()[0];
+    }
+
+    /** How many rides on this phone are on the Deck too. */
+    int ridesHome() {
+        return counts()[1];
+    }
+
+    /**
+     * {waiting, home}. The screens ask every time they draw, so the list of
+     * rides is read again only once it has been written since the last count.
+     */
+    private int[] counts() {
+        long stamp = RideStore.stamp(app);
+        if (counted != null && stamp == countedAt) return counted;
+        int waiting = 0;
+        int home = 0;
         JSONArray rides = RideStore.load(app);
         for (int i = 0; i < rides.length(); i++) {
             JSONObject r = rides.optJSONObject(i);
-            if (r != null && !RideStore.ON_MAC.equals(r.optString("deck"))
-                    && new File(RideStore.dir(app), r.optString("file")).isFile()) count++;
+            if (waiting(r)) waiting++;
+            else if (r != null && RideStore.ON_MAC.equals(r.optString("deck"))) home++;
         }
-        return count;
+        counted = new int[] {waiting, home};
+        countedAt = stamp;
+        return counted;
     }
 
-    String syncStatus() {
-        if (sending) return progress;
-        int n = ridesWaiting();
-        if (n == 0) return "Everything synced";
-        String queued = n + (n == 1 ? " ride" : " rides");
-        if (state != LINKED) return queued + " waiting for your home Deck";
-        if (!uploads) return queued + " queued · Deck uploads are off";
-        if (!problem.isEmpty()) return queued + " queued · Sync interrupted";
-        return queued + " ready to sync";
+    /** This phone has been let in by a Deck and still holds rides that Deck does not. */
+    private boolean owed() {
+        return everLinked() && ridesWaiting() > 0;
     }
 
-    long lastSync() { return prefs.getLong("deck_last_sync", 0); }
+    /** True while rides are travelling. {@link #progress} then says which. */
+    boolean sending() {
+        return sending;
+    }
+
+    /** "Sending ride 2 of 5" while rides are travelling. */
+    String progress() {
+        return progress;
+    }
+
+    /** When a ride last reached the Deck, in clock time, or 0 if none has. */
+    long lastSync() {
+        return prefs.getLong(PREF_SYNCED, 0);
+    }
+
+    /**
+     * How many rides went home with the app off screen and have not been said
+     * on it since. Asking takes down the notice that was left for them and
+     * starts the count again, so ask only when the answer is about to be shown.
+     */
+    int takeArrivedAway() {
+        int unseen = prefs.getInt(PREF_UNSEEN, 0);
+        if (unseen > 0) {
+            prefs.edit().remove(PREF_UNSEEN).apply();
+            SyncNotice.clear(app);
+        }
+        return unseen;
+    }
 
     /** This phone's own address on that network, such as "192.168.1.57", or empty. */
     String phoneAddress() {
@@ -448,14 +516,24 @@ final class Deck {
     }
 
     private final Runnable settled = () -> {
+        boolean owed = owed();
+        // A different network is a new chance of being home. The system is asked for a run
+        // from the start of its waits: it can send when this app is asleep or held off the
+        // network, which the try below cannot.
+        if (owed) askForRun();
         if (foreground) {
             stopListening();
             startListening();
             refresh();
-        } else if (everLinked() && !unsent().isEmpty()) {
+        } else if (owed) {
             offload(null);
         }
     };
+
+    /** Has the system run the send the next time the phone is on Wi-Fi. */
+    private void askForRun() {
+        DeckJob.schedule(app);
+    }
 
     private void networkIs(String now) {
         if (now.equals(lastNetwork)) return;
@@ -661,7 +739,11 @@ final class Deck {
                         : "Found a Deck at " + hits.get(0).address;
                 note("Search: " + searchNote);
                 changed();
-                refresh();
+                final List<Runnable> waiting = new ArrayList<>(afterSearch);
+                afterSearch.clear();
+                lookThen(() -> {
+                    for (Runnable r : waiting) r.run();
+                });
             });
         });
     }
@@ -678,6 +760,26 @@ final class Deck {
             prefix = 24;
         }
         return DeckLink.neighbours(own.substring(0, slash), prefix, DeckLink.PORT);
+    }
+
+    /**
+     * Whether this phone is on the network the Deck last answered on, going by
+     * their addresses. A Deck that is silent there has most likely been handed
+     * a new address, which is worth asking the neighbours about. On any other
+     * network a silent Deck is simply not there.
+     */
+    private boolean onDecksNetwork() {
+        String own = ownAddress();
+        int slash = own.indexOf('/');
+        if (slash < 0) return false;
+        int prefix;
+        try {
+            prefix = Integer.parseInt(own.substring(slash + 1));
+        } catch (NumberFormatException e) {
+            prefix = 24;
+        }
+        return DeckLink.sameNetwork(own.substring(0, slash), prefix,
+                prefs.getString(PREF_LAST, ""));
     }
 
     /** This phone's IPv4 address and prefix on the network in use, as "192.168.1.57/24", or empty. */
@@ -845,11 +947,10 @@ final class Deck {
         JSONArray rides = RideStore.load(app);
         for (int i = 0; i < rides.length() && out.size() < MAX_RIDES_A_RUN; i++) {
             JSONObject r = rides.optJSONObject(i);
-            if (r == null || RideStore.ON_MAC.equals(r.optString("deck"))) continue;
+            if (!waiting(r)) continue;
             Work w = new Work();
             w.file = r.optString("file");
             w.gpx = new File(RideStore.dir(app), w.file);
-            if (w.file.isEmpty() || !w.gpx.isFile() || w.gpx.length() == 0) continue;
             w.mtimeSec = w.gpx.lastModified() / 1000;
             w.summaryName = w.file.replaceAll("\\.[A-Za-z0-9]+$", "") + ".json";
             w.summary = summary(r);
@@ -903,12 +1004,39 @@ final class Deck {
                 startListening();
                 main.postDelayed(() -> {
                     if (!foreground) stopListening();
-                    lookThen(() -> sendIfHome(done));
+                    lookThen(() -> sendOrSearch(done));
                 }, LISTEN_MS);
             } else {
                 sendIfHome(done);
             }
         });
+    }
+
+    /**
+     * With the app off screen and nothing heard: if this is the network the
+     * Deck was last on, ask its neighbours before giving up. The search
+     * spaces itself out, so a Deck that is switched off is not asked for at
+     * every try.
+     */
+    private void sendOrSearch(final Done done) {
+        if (state != NOT_FOUND || !onDecksNetwork()) {
+            sendIfHome(done);
+            return;
+        }
+        search(false);
+        // Either the network is being asked, or the search held back and looked instead.
+        (searching ? afterSearch : afterLook).add(() -> sendIfHome(done));
+    }
+
+    /**
+     * Offers every ride to the Deck again, for a Deck that has lost some. The
+     * ones it still holds are marked as home again without travelling.
+     */
+    void sendAllAgain(Done done) {
+        RideStore.forgetOnMac(app);
+        if (host != null) host.ridesChanged();
+        changed();
+        offload(done);
     }
 
     private void sendIfHome(Done done) {
@@ -941,9 +1069,9 @@ final class Deck {
             for (final Work w : work) {
                 final String label = "Sending ride " + (++index) + " of " + work.size();
                 items.add(new DeckLink.Item(w.file, w.gpx.length(), w.mtimeSec, "ride",
-                        () -> { progress = label; return new FileInputStream(w.gpx); }));
+                        () -> { progressIs(label); return new FileInputStream(w.gpx); }));
                 items.add(new DeckLink.Item(w.summaryName, w.summary.length, w.mtimeSec, "ride",
-                        () -> { progress = label; return new ByteArrayInputStream(w.summary); }));
+                        () -> { progressIs(label); return new ByteArrayInputStream(w.summary); }));
             }
             final DeckLink.Outcome o = DeckLink.send(to, key, device, items);
             main.post(() -> {
@@ -956,7 +1084,11 @@ final class Deck {
                         arrived++;
                     }
                 }
-                if (arrived > 0) prefs.edit().putLong("deck_last_sync", System.currentTimeMillis()).apply();
+                if (arrived > 0) {
+                    prefs.edit().putLong(PREF_SYNCED, System.currentTimeMillis()).apply();
+                }
+                arrivedThisSend += arrived;
+                travelledThisSend += o.sentNow;
                 String trouble = "";
                 if (o.stopped != null) {
                     trouble = o.stopped;
@@ -965,20 +1097,38 @@ final class Deck {
                     trouble = "The Deck did not take " + first.getKey() + ": " + first.getValue();
                 }
                 problem = trouble;
-                if (arrived > 0 && o.sentNow > 0) {
-                    say(arrived == 1 ? "1 ride sent to your Deck"
-                            : arrived + " rides sent to your Deck", true);
-                }
-                // The same trouble is said once, not at every look.
-                if (!trouble.isEmpty() && !trouble.equals(lastProblem)) say(trouble, false);
-                lastProblem = trouble;
                 if (arrived > 0 && host != null) host.ridesChanged();
+                boolean left = !unsent().isEmpty();
+                if (trouble.isEmpty() && left && arrived > 0) {
+                    // More rides than one run holds, or one saved meanwhile: carry straight
+                    // on. Whoever is waiting to hear how it went hears once, at the end. A
+                    // run that got nothing home does not go round again.
+                    send(null);
+                    return;
+                }
+                if (arrivedThisSend > 0 && travelledThisSend > 0) arrivedHome(arrivedThisSend);
+                arrivedThisSend = 0;
+                travelledThisSend = 0;
+                // The same trouble is said once, not at every look.
+                if (!trouble.isEmpty() && !trouble.equals(lastProblem) && host != null) {
+                    host.say(trouble);
+                }
+                lastProblem = trouble;
                 changed();
-                boolean nothingLeft = trouble.isEmpty() && unsent().isEmpty();
+                boolean nothingLeft = trouble.isEmpty() && !left;
+                // Something is still owed: the system is asked to come back for it. When this
+                // is the system's own run it is not asked, and the run's ending says so.
                 if (!nothingLeft) DeckJob.schedule(app);
                 sent(nothingLeft, trouble.isEmpty() ? null : trouble);
             });
         });
+    }
+
+    /** From the sending thread: which ride is travelling now. The screens are told once a ride. */
+    private void progressIs(String label) {
+        if (label.equals(progress)) return;
+        progress = label;
+        main.post(this::changed);
     }
 
     private void sent(boolean ok, String message) {
@@ -987,11 +1137,21 @@ final class Deck {
         for (Done d : waiting) d.done(ok, message);
     }
 
-    /** On the screen when the app is showing; good news also as a toast when it is not. */
-    private void say(String message, boolean good) {
+    /**
+     * Rides reached the Deck. Said on the screen when the app is showing. When
+     * it is not, a notice is left where the rider will find it, and the count
+     * is kept for the screen to say the next time it is in front.
+     */
+    private void arrivedHome(int rides) {
+        String message = rides == 1 ? "1 ride sent to your Deck" : rides + " rides sent to your Deck";
         if (host != null) {
             host.say(message);
-        } else if (good) {
+            return;
+        }
+        int unseen = prefs.getInt(PREF_UNSEEN, 0) + rides;
+        prefs.edit().putInt(PREF_UNSEEN, unseen).apply();
+        // A phone that shows no notices still gets a word, for whoever is looking at it.
+        if (!SyncNotice.ridesHome(app, unseen, ridesWaiting())) {
             Toast.makeText(app, message, Toast.LENGTH_LONG).show();
         }
     }

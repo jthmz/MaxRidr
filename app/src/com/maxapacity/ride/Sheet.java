@@ -222,6 +222,14 @@ final class Sheet extends FrameLayout {
         return current;
     }
 
+    /**
+     * True while a sheet is up and staying. One on its way out no longer needs
+     * the foot of the screen kept clear for its buttons.
+     */
+    static boolean up() {
+        return current() != null && !current.closing;
+    }
+
     /** @return true if a sheet was showing and has been dismissed */
     static boolean dismissCurrent() {
         if (current() == null) return false;

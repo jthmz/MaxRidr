@@ -1,10 +1,16 @@
 package com.maxapacity.ride;
 
 import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
 import android.text.TextUtils;
+import android.text.format.DateUtils;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
@@ -21,7 +27,10 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -87,6 +96,7 @@ final class DeckView extends Panel {
     protected void onClose() {
         stayAwake(false);
         stopPolling();
+        PhoneDeck.watched = false;
     }
 
     /**
@@ -102,6 +112,7 @@ final class DeckView extends Panel {
     @Override
     void onHostPause() {
         stopPolling();
+        PhoneDeck.watched = false;
     }
 
     @Override
@@ -113,6 +124,7 @@ final class DeckView extends Panel {
     /** Starts again from what the link is now. */
     void restart() {
         stopPolling();
+        homeHolds = -1;
         receiverText = "";
         loadedOnce = false;
         shownState = "";
@@ -132,10 +144,17 @@ final class DeckView extends Panel {
         main.postDelayed(relook, RELOOK_MS);
     }
 
-    /** The link came up, dropped or moved to another address. */
+    /** The link came up, dropped or moved to another address, or rides moved on their way home. */
     void linkChanged() {
         Deck d = Deck.get(getContext());
-        if (isOpen() && !showing.equals(key(d))) restart();
+        if (!isOpen()) return;
+        if (!showing.equals(key(d))) {
+            restart();
+        } else if (syncBox != null && syncBox.getParent() == content && !syncKey(d).equals(shownSync)) {
+            // Where the rides stand changed and nothing else did: only that card is redrawn,
+            // so the rest of the screen keeps its place.
+            fillSync(d);
+        }
     }
 
     /** Everything about the link this screen draws from. */
@@ -165,6 +184,10 @@ final class DeckView extends Panel {
         final int gen = generation;
         final String url = baseUrl() + "/api/state";
         final String token = Deck.get(getContext()).requestKey();
+        // What the home phone holds is only compared with what this phone has sent when
+        // nothing was on its way between the asking and the answer.
+        final int sentAtAsk = Deck.get(getContext()).ridesHome();
+        final boolean busyAtAsk = Deck.get(getContext()).sending();
         io.execute(() -> {
             JSONObject state = null;
             String error = null;
@@ -193,7 +216,8 @@ final class DeckView extends Panel {
                 if (gen != generation) return;
                 if (fState != null) {
                     loadedOnce = true;
-                    showState(fState);
+                    Deck d = Deck.get(getContext());
+                    showState(fState, !busyAtAsk && !d.sending() && d.ridesHome() == sentAtAsk);
                 } else {
                     if (!loadedOnce) {
                         showError(fError);
@@ -259,11 +283,28 @@ final class DeckView extends Panel {
     // ---- States ---------------------------------------------------------
 
     private void showEmpty() {
-        Deck d = Deck.get(getContext());
+        Context c = getContext();
+        Deck d = Deck.get(c);
         boolean busy = d.state() == Deck.LOOKING || d.searching();
-        status.set(!d.onNetwork() ? "NO WI-FI" : busy ? "SEARCHING" : "NOT FOUND", Ui.TEXT_3);
         content.removeAllViews();
-        if (d.everLinked()) syncCard(d);
+        if (d.everLinked()) {
+            // A phone that has a Deck spends most of its life away from it. That is not a
+            // fault to report: it says where the rides stand, and what happens when it is home.
+            status.set(!d.onNetwork() ? "AWAY" : busy ? "SEARCHING" : "NOT IN REACH", Ui.TEXT_3);
+            syncCard(d);
+            LinearLayout group = Ui.column(c);
+            group.setBackground(Ui.panel(c, Ui.SURFACE, Ui.HAIRLINE, 16));
+            group.setClipToOutline(true);
+            tapRow(group, Icons.LINK, "Deck connection", !d.onNetwork()
+                    ? "Not on Wi-Fi. Your Deck is looked for when this phone is"
+                    : busy ? "Looking for your Deck on this Wi-Fi"
+                    : "No Deck has answered on this Wi-Fi", host::editDeckConnection);
+            tapRow(group, Icons.MONITOR, "Make this phone my Deck",
+                    "Receive rides here instead of sending them", this::startReceiver);
+            content.addView(group, Ui.top(c, Ui.matchWrap(), 12));
+            return;
+        }
+        status.set(!d.onNetwork() ? "NO WI-FI" : busy ? "SEARCHING" : "NOT FOUND", Ui.TEXT_3);
         role("Make this phone my Deck", "Leave this phone at home to receive rides over Wi-Fi.",
                 Icons.MONITOR, this::startReceiver);
         role("Connect to my Deck", "Send rides from this phone when you get home.",
@@ -283,6 +324,8 @@ final class DeckView extends Panel {
 
     void startReceiver() {
         PhoneDeck.enable(getContext(), true);
+        // A ride that lands while nobody is looking is told with a notice.
+        host.allowNotices();
         if (!isOpen()) open();
         stopPolling();
         showReceiver();
@@ -296,7 +339,21 @@ final class DeckView extends Panel {
         if (PhoneDeck.running) showReceiver();
         else restart();
     };
+    /** The auto-sync card on screen, and what it was drawn from. */
+    private LinearLayout syncBox;
+    private String shownSync = "";
+    /**
+     * How many of this phone's rides the home phone said it holds, and how
+     * many this phone had sent when it said so. -1 when it has not said, or
+     * when this phone's own count has moved on since.
+     */
+    private int homeHolds = -1;
+    private int homeSent;
     private String receiverText = "";
+    /** The sheet showing a pairing code, while it is up. */
+    private Sheet pairing;
+    /** How many pairings there had been when this screen last said so. */
+    private long pairingsSeen = PhoneDeck.pairings();
     private java.util.List<DeckInbox.Ride> inbox = java.util.Collections.emptyList();
     private long inboxRevision = -1;
     private boolean loadingInbox;
@@ -323,34 +380,116 @@ final class DeckView extends Panel {
     }
 
     private static String time(Context c, long when) {
-        return android.text.format.DateUtils.formatDateTime(c, when,
-                android.text.format.DateUtils.FORMAT_SHOW_TIME | android.text.format.DateUtils.FORMAT_SHOW_DATE);
+        return DateUtils.formatDateTime(c, when,
+                DateUtils.FORMAT_SHOW_TIME | DateUtils.FORMAT_SHOW_DATE);
     }
 
+    /** "today at 5:36 PM", or "Nov 30 at 5:36 PM" for another day. */
+    static String when(Context c, long at) {
+        String clock = DateUtils.formatDateTime(c, at, DateUtils.FORMAT_SHOW_TIME);
+        if (DateUtils.isToday(at)) return "today at " + clock;
+        return DateUtils.formatDateTime(c, at, DateUtils.FORMAT_SHOW_DATE
+                | DateUtils.FORMAT_ABBREV_MONTH | DateUtils.FORMAT_NO_YEAR) + " at " + clock;
+    }
+
+    private static String rides(int n) {
+        return n == 1 ? "1 ride" : n + " rides";
+    }
+
+    /** Everything the sync card draws from, so a poll that changes none of it rebuilds nothing. */
+    private String syncKey(Deck d) {
+        return d.sending() + d.progress() + d.ridesWaiting() + " " + d.ridesHome() + " "
+                + d.lastSync() + d.problem() + d.state() + d.uploads() + " " + missingAtHome(d);
+    }
+
+    /**
+     * How many rides this phone has sent that the home phone no longer holds:
+     * a new home phone, or one that was wiped. Only said from a moment when
+     * both counts stood still. Once this phone's count moves, by a ride going
+     * home or one being deleted, what the home phone said is out of date and
+     * nothing is claimed until it says again.
+     */
+    private int missingAtHome(Deck d) {
+        if (homeHolds >= 0 && d.ridesHome() != homeSent) homeHolds = -1;
+        if (homeHolds < 0 || d.state() != Deck.LINKED || d.sending()) return 0;
+        return Math.max(0, homeSent - homeHolds);
+    }
+
+    /**
+     * Where the riding phone's rides stand: all home, on their way, or
+     * waiting, and when waiting, what for.
+     */
     private void syncCard(Deck d) {
         Context c = getContext();
-        LinearLayout card = Ui.card(c);
+        syncBox = Ui.card(c);
+        fillSync(d);
+        content.addView(syncBox, Ui.top(c, Ui.matchWrap(), content.getChildCount() == 0 ? 0 : 12));
+    }
+
+    private void fillSync(final Deck d) {
+        Context c = getContext();
+        LinearLayout card = syncBox;
+        card.removeAllViews();
+        shownSync = syncKey(d);
         card.addView(Ui.label(c, "AUTO-SYNC"));
-        TextView sync = Ui.title(c, d.syncStatus());
-        sync.setSingleLine(false);
-        card.addView(sync, Ui.top(c, Ui.matchWrap(), 8));
-        if (d.lastSync() > 0) card.addView(Ui.small(c, "Last synced " + time(c, d.lastSync()), Ui.TEXT_2));
-        if (d.ridesWaiting() > 0) {
-            View retry = Ui.button(c, "Retry sync", Icons.REFRESH_CW, Ui.SECONDARY);
-            retry.setOnClickListener(v -> d.offload((ok, why) -> host.say(ok ? "Everything synced"
-                    : why == null ? "Waiting for your home Deck" : why)));
-            card.addView(retry, Ui.top(c, Ui.matchWrap(), 12));
+        int waiting = d.ridesWaiting();
+        int home = d.ridesHome();
+        int missing = missingAtHome(d);
+        String headline;
+        String detail = "";
+        String trouble = "";
+        if (d.sending()) {
+            headline = d.progress();
+        } else if (waiting == 0 && missing > 0) {
+            headline = (missing == 1 ? "1 ride is" : missing + " rides are") + " missing at home";
+            trouble = "This phone has sent " + rides(home) + ". Your home Deck holds "
+                    + (homeHolds == 0 ? "none of them." : "only " + homeHolds + ".");
+        } else if (waiting == 0) {
+            headline = home == 0 ? "Nothing to send yet" : home == 1 ? "Your ride is home"
+                    : "Every ride is home";
+            detail = home == 0 ? "A ride goes home by itself once it is saved and this phone is on"
+                    + " your Deck's Wi-Fi."
+                    : rides(home) + " on your Deck" + (d.lastSync() > 0 ? ". Last sent "
+                    + when(c, d.lastSync()) + "." : ".");
+        } else {
+            headline = rides(waiting) + " waiting";
+            if (d.state() != Deck.LINKED) {
+                detail = (waiting == 1 ? "It goes" : "They go") + " by " + (waiting == 1 ? "itself"
+                        : "themselves") + " the next time this phone is on your Deck's Wi-Fi.";
+            } else if (!d.uploads()) {
+                trouble = "Ride upload is switched off on the Deck.";
+            } else if (!d.problem().isEmpty()) {
+                trouble = d.problem() + ".";
+            } else {
+                detail = "Your Deck is in reach.";
+            }
         }
-        content.addView(card, Ui.matchWrap());
+        TextView title = Ui.title(c, headline);
+        title.setSingleLine(false);
+        card.addView(title, Ui.top(c, Ui.matchWrap(), 8));
+        if (!detail.isEmpty()) {
+            card.addView(Ui.even(Ui.small(c, detail, Ui.TEXT_2)), Ui.top(c, Ui.matchWrap(), 4));
+        }
+        if (!trouble.isEmpty()) {
+            card.addView(Ui.even(Ui.small(c, trouble, Ui.WARN)), Ui.top(c, Ui.matchWrap(), 4));
+        }
+        final Deck.Done said = (ok, why) -> host.say(ok ? "Every ride is home"
+                : why == null ? "Your Deck is not in reach" : why);
+        if (waiting > 0 && !d.sending()) {
+            View now = Ui.button(c, "Sync now", Icons.REFRESH_CW, Ui.SECONDARY);
+            now.setOnClickListener(v -> d.offload(said));
+            card.addView(now, Ui.top(c, Ui.matchWrap(), 12));
+        } else if (missing > 0 && !d.sending()) {
+            // Every ride is offered again. The ones the Deck still holds do not travel twice.
+            View again = Ui.button(c, "Send them again", Icons.REFRESH_CW, Ui.SECONDARY);
+            again.setOnClickListener(v -> d.sendAllAgain(said));
+            card.addView(again, Ui.top(c, Ui.matchWrap(), 12));
+        }
     }
 
     private void inboxCards() {
         Context c = getContext();
-        content.addView(Ui.label(c, "RIDE INBOX  ·  " + inbox.size()), Ui.top(c, Ui.matchWrap(), 20));
-        if (inbox.isEmpty()) {
-            content.addView(Ui.body(c, loadingInbox ? "Loading rides…" : "Completed rides appear here when your riding phone comes home.",
-                    Ui.TEXT_2), Ui.top(c, Ui.matchWrap(), 8));
-        }
+        content.addView(Ui.label(c, "RIDE INBOX  ·  " + inbox.size()), Ui.top(c, Ui.matchWrap(), 24));
         boolean first = true;
         for (DeckInbox.Ride ride : inbox) {
             JSONObject r = ride.stats;
@@ -364,31 +503,81 @@ final class DeckView extends Panel {
                 card.addView(new RideDetailPanel.RouteView(c, preview),
                         Ui.top(c, new LinearLayout.LayoutParams(-1, dp(116)), 12));
             }
-            first = false;
             card.setOnClickListener(v -> host.showReceivedRide(ride));
-            content.addView(card, Ui.top(c, Ui.matchWrap(), 10));
+            content.addView(card, Ui.top(c, Ui.matchWrap(), first ? 8 : 12));
+            first = false;
         }
+    }
+
+    /** Whether this phone lets the receiver run in the background without holding it back. */
+    private static boolean unrestricted(Context c) {
+        PowerManager power = c.getSystemService(PowerManager.class);
+        return power == null || power.isIgnoringBatteryOptimizations(c.getPackageName());
+    }
+
+    /** The code on show was used: put it away and say who is paired. */
+    private void pairedJustNow() {
+        long now = PhoneDeck.pairings();
+        if (now == pairingsSeen) return;
+        pairingsSeen = now;
+        if (pairing != null && Sheet.current() == pairing) pairing.dismiss();
+        pairing = null;
+        host.say("Paired with " + PhoneDeck.lastPaired + ". Its rides will arrive here by"
+                + " themselves");
     }
 
     private void showReceiver() {
         Context c = getContext();
         boolean ready = !PhoneDeck.address.isEmpty();
         String state = ready ? "Ready to receive" : PhoneDeck.status;
-        status.set(state.toUpperCase(Locale.US), ready ? Ui.OK : Ui.WARN);
-        long last = c.getSharedPreferences("home-deck", 0).getLong("last-ride-at", 0);
+        // One word in the badge, so the screen's name beside it is not squeezed out on a
+        // small phone. The card under it says the rest.
+        status.set(ready ? "READY" : state.startsWith("Waiting") ? "NO WI-FI"
+                : state.startsWith("Retrying") ? "RETRYING" : "STARTING", ready ? Ui.OK : Ui.WARN);
+        SharedPreferences prefs = c.getSharedPreferences("home-deck", 0);
+        long last = prefs.getLong("last-ride-at", 0);
         loadInbox();
-        String detail = ready ? "Listening for your riding phone" : state;
-        String receipt = "";
-        if (last > 0 && inboxRevision >= 0) {
-            String when = android.text.format.DateUtils.formatDateTime(c, last,
-                    android.text.format.DateUtils.FORMAT_SHOW_TIME
-                    | (android.text.format.DateUtils.isToday(last) ? 0 : android.text.format.DateUtils.FORMAT_SHOW_DATE));
-            if (ready) detail = inbox.size() + (inbox.size() == 1 ? " ride home" : " rides home");
-            receipt = "Last received " + when;
+        // The inbox is in front: a notice left about rides that came in has done its job.
+        PhoneDeck.watched = true;
+        if (prefs.getInt("unseen", 0) > 0) {
+            prefs.edit().remove("unseen").apply();
+            SyncNotice.clearReceived(c);
         }
+        pairedJustNow();
+
+        final List<PhoneDeck.Phone> phones = PhoneDeck.phones(c);
+        boolean loaded = inboxRevision >= 0;
+        boolean awake = unrestricted(c);
         String progress = PhoneDeckRequest.syncProgress();
-        if (ready && !progress.isEmpty()) detail = progress;
-        String display = detail + receipt;
+        String headline;
+        String detail = last > 0 && loaded ? "Last received " + when(c, last) + "." : "";
+        boolean pairFirst = false;
+        if (!ready) {
+            headline = state;
+            if (detail.isEmpty()) detail = "Rides come in once this phone is on your home Wi-Fi.";
+        } else if (!progress.isEmpty()) {
+            headline = progress;
+        } else if (!loaded) {
+            headline = "Listening for your riding phone";
+        } else if (!inbox.isEmpty()) {
+            headline = rides(inbox.size()) + " home";
+        } else if (phones.isEmpty()) {
+            pairFirst = true;
+            headline = "Pair your riding phone";
+            detail = "After that its rides arrive here by themselves, every time it comes home"
+                    + " to this Wi-Fi.";
+        } else {
+            headline = "Listening for " + (phones.size() == 1 ? phones.get(0).name
+                    : "your riding phones");
+            detail = "Rides arrive here by themselves when " + (phones.size() == 1 ? "it comes"
+                    : "they come") + " home to this Wi-Fi.";
+        }
+        StringBuilder key = new StringBuilder(headline).append('|').append(detail).append('|')
+                .append(awake).append('|').append(inboxRevision);
+        for (PhoneDeck.Phone p : phones) {
+            key.append('|').append(p.id).append(p.name).append(p.seenAt);
+        }
+        String display = key.toString();
         if (!display.equals(receiverText)) {
             receiverText = display;
             content.removeAllViews();
@@ -399,18 +588,29 @@ final class DeckView extends Panel {
             logo.setContentDescription("MAXAPACITY");
             header.addView(logo, new LinearLayout.LayoutParams(dp(150), dp(42)));
             header.addView(Ui.label(c, "AUTO-SYNC"), Ui.top(c, Ui.matchWrap(), 12));
-            TextView headline = Ui.title(c, detail);
-            headline.setSingleLine(false);
-            header.addView(headline, Ui.top(c, Ui.matchWrap(), 8));
-            if (!receipt.isEmpty()) header.addView(Ui.small(c, receipt, Ui.TEXT_2), Ui.top(c, Ui.matchWrap(), 4));
-            View pair = Ui.button(c, "Pair a riding phone", Icons.LINK, Ui.SECONDARY);
-            pair.setOnClickListener(v -> pairingSheet());
-            header.addView(pair, Ui.top(c, Ui.matchWrap(), 12));
+            TextView title = Ui.title(c, headline);
+            title.setSingleLine(false);
+            header.addView(title, Ui.top(c, Ui.matchWrap(), 8));
+            if (!detail.isEmpty()) {
+                header.addView(Ui.even(Ui.small(c, detail, Ui.TEXT_2)), Ui.top(c, Ui.matchWrap(), 4));
+            }
+            if (phones.isEmpty()) {
+                // The one thing to do next is the one bright button. Once a phone is paired
+                // the way to add another moves down beside it.
+                View pair = Ui.button(c, "Pair a riding phone", Icons.LINK,
+                        pairFirst ? Ui.PRIMARY : Ui.SECONDARY);
+                pair.setOnClickListener(v -> pairingSheet());
+                header.addView(pair, Ui.top(c, Ui.matchWrap(), 16));
+            }
             content.addView(header, Ui.matchWrap());
-            inboxCards();
+            if (!awake) keepListeningCard();
+            // With nothing received the header already says what will happen. An empty inbox
+            // under it would only say the same again.
+            if (!inbox.isEmpty()) inboxCards();
+            if (!phones.isEmpty()) phoneRows(phones);
             if (!inbox.isEmpty()) content.addView(Support.card(c, host), Ui.top(c, Ui.matchWrap(), 16));
             View stop = Ui.button(c, "Stop receiving", Icons.UNLINK, Ui.SECONDARY);
-            content.addView(stop, Ui.top(c, Ui.matchWrap(), 20));
+            content.addView(stop, Ui.top(c, Ui.matchWrap(), 24));
             stop.setOnClickListener(v -> {
                 PhoneDeck.enable(c, false);
                 main.removeCallbacks(receiverRefresh);
@@ -421,14 +621,117 @@ final class DeckView extends Panel {
         main.postDelayed(receiverRefresh, 1000);
     }
 
+    /**
+     * Phones that save battery by putting background apps to sleep can put
+     * the receiver to sleep with them. Shown only until the rider has let it
+     * run freely.
+     */
+    private void keepListeningCard() {
+        final Context c = getContext();
+        LinearLayout card = Ui.card(c);
+        LinearLayout head = Ui.row(c);
+        head.addView(Ui.icon(c, Icons.TRIANGLE_ALERT, 16, Ui.WARN));
+        head.addView(Ui.label(c, "KEEP IT LISTENING"), Ui.left(c, Ui.weighted(), 8));
+        card.addView(head, Ui.matchWrap());
+        card.addView(Ui.even(Ui.body(c, "To save battery, this phone may put the receiver to sleep,"
+                + " and a ride would wait until it wakes. Let it run in the background without"
+                + " that limit.", Ui.TEXT_2)), Ui.top(c, Ui.matchWrap(), 8));
+        View allow = Ui.button(c, "Allow", Icons.SHIELD_CHECK, Ui.SECONDARY);
+        allow.setOnClickListener(v -> host.launch(new Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:" + c.getPackageName()))));
+        card.addView(allow, Ui.top(c, Ui.matchWrap(), 12));
+        content.addView(card, Ui.top(c, Ui.matchWrap(), 12));
+    }
+
+    /** The riding phones this Deck lets in, each with what it has sent, and the way to add one. */
+    private void phoneRows(List<PhoneDeck.Phone> phones) {
+        Context c = getContext();
+        final Map<String, Integer> sent = new HashMap<>();
+        for (DeckInbox.Ride ride : inbox) sent.merge(ride.rider, 1, Integer::sum);
+        content.addView(Ui.label(c, "RIDING PHONES  \u00B7  " + phones.size()),
+                Ui.top(c, Ui.matchWrap(), 24));
+        LinearLayout group = Ui.column(c);
+        group.setBackground(Ui.panel(c, Ui.SURFACE, Ui.HAIRLINE, 16));
+        group.setClipToOutline(true);
+        for (final PhoneDeck.Phone p : phones) {
+            final int count = sent.containsKey(p.id) ? sent.get(p.id) : 0;
+            String detail = count == 0 ? "No rides from it yet" : rides(count)
+                    + (p.seenAt > 0 ? "  \u00B7  last sync " + when(c, p.seenAt) : "");
+            tapRow(group, Icons.SMARTPHONE, p.name, detail, () -> phoneSheet(p, count));
+        }
+        tapRow(group, Icons.PLUS, "Pair another phone", "Shows a code to enter on it",
+                this::pairingSheet);
+        content.addView(group, Ui.top(c, Ui.matchWrap(), 8));
+    }
+
+    /** A row in a group of them: what it is, a line under it, and a tap that goes somewhere. */
+    private void tapRow(LinearLayout group, String icon, String name, String detail,
+            final Runnable tap) {
+        Context c = getContext();
+        if (group.getChildCount() > 0) {
+            LinearLayout.LayoutParams line = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+            line.leftMargin = dp(52);
+            group.addView(Ui.divider(c), line);
+        }
+        LinearLayout row = Ui.row(c);
+        row.setMinimumHeight(dp(64));
+        row.setPadding(dp(16), dp(12), dp(16), dp(12));
+        row.addView(Ui.icon(c, icon, 20, Ui.TEXT_2));
+        LinearLayout text = Ui.column(c);
+        TextView title = Ui.body(c, name, Ui.TEXT);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        text.addView(title);
+        TextView under = Ui.small(c, detail, Ui.TEXT_3);
+        under.setSingleLine(true);
+        under.setEllipsize(TextUtils.TruncateAt.END);
+        text.addView(under, Ui.top(c, Ui.matchWrap(), 2));
+        row.addView(text, Ui.left(c, Ui.weighted(), 16));
+        row.addView(Ui.icon(c, Icons.CHEVRON_RIGHT, 18, Ui.TEXT_3), Ui.left(c,
+                new LinearLayout.LayoutParams(dp(18), dp(18)), 8));
+        row.setBackground(Ui.ghost(c, 0));
+        row.setContentDescription(name + ", " + detail);
+        row.setOnClickListener(v -> tap.run());
+        group.addView(row, Ui.matchWrap());
+    }
+
+    /** One riding phone: what it has sent, and the way to stop letting it in. */
+    private void phoneSheet(final PhoneDeck.Phone p, int count) {
+        final Context c = getContext();
+        String facts = (p.pairedAt > 0 ? "Paired " + when(c, p.pairedAt) + ". " : "")
+                + (count == 0 ? "No rides have come from it yet."
+                : rides(count) + " received." + (p.seenAt > 0 ? " It last synced "
+                + when(c, p.seenAt) + "." : ""));
+        new Sheet(host.frame(), p.name, facts)
+                .item(Icons.UNLINK, "Remove this phone", "It will need a new code to send rides"
+                        + " here again. The rides it has sent stay.", true, () -> {
+                    PhoneDeck.unpair(c, p.id);
+                    redrawReceiver();
+                    host.say(p.name + " can no longer send rides here", "UNDO", () -> {
+                        PhoneDeck.repair(c, p.id);
+                        redrawReceiver();
+                    });
+                })
+                .action("Done", Ui.SECONDARY, true, null).show();
+    }
+
+    private void redrawReceiver() {
+        receiverText = "";
+        if (isOpen() && PhoneDeck.running) showReceiver();
+    }
+
     private void pairingSheet() {
         Context c = getContext();
         String code = PhoneDeck.newCode();
         TextView digits = Ui.value(c, code.substring(0, 3) + " " + code.substring(3), 42);
         digits.setGravity(android.view.Gravity.CENTER);
-        new Sheet(host.frame(), "Pair a riding phone", null)
+        pairingsSeen = PhoneDeck.pairings();
+        pairing = new Sheet(host.frame(), "Pair a riding phone", null)
                 .view(digits)
-                .view(Ui.body(c, "Enter this on your riding phone. The code lasts five minutes.", Ui.TEXT_2))
+                .view(Ui.body(c, "On the riding phone, open Deck and enter this code. Both phones"
+                        + " have to be on this Wi-Fi. The code lasts five minutes.", Ui.TEXT_2))
                 .action("Done", Ui.SECONDARY, true, null).show();
     }
 
@@ -473,22 +776,39 @@ final class DeckView extends Panel {
     }
 
     void showState(JSONObject s) {
+        showState(s, true);
+    }
+
+    /** @param steady no ride was on its way while the Deck was asked, so its counts can be compared */
+    private void showState(JSONObject s, boolean steady) {
         // The Deck's own link to the Car Thing: "connected", "no Car Thing on USB", ...
         String link = s.optString("link", "unknown");
         boolean linked = "connected".equals(link);
-        if (s.optBoolean("phoneDeck")) status.set("HOME DECK LINKED", Ui.OK);
+        if (s.optBoolean("phoneDeck")) status.set("LINKED", Ui.OK);
         else status.set(linked ? "CAR THING LINKED" : "CAR THING OFF", linked ? Ui.OK : Ui.WARN);
 
         // Polled every two seconds: rebuild only when something actually changed,
         // so the screen does not flicker or lose its scroll position.
         Deck deck = Deck.get(getContext());
-        String now = s.toString() + deck.syncStatus() + deck.lastSync();
-        if (now.equals(shownState)) return;
+        // The sync card looks after itself: here when the home phone's count is news, and in
+        // linkChanged when this phone's is. The rest follows what the Deck says.
+        if (steady) {
+            homeHolds = s.optBoolean("phoneDeck") && s.has("rides") ? s.optInt("rides") : -1;
+            homeSent = deck.ridesHome();
+        }
+        String now = s.toString();
+        if (now.equals(shownState)) {
+            if (syncBox != null && syncBox.getParent() == content && !syncKey(deck).equals(shownSync)) {
+                fillSync(deck);
+            }
+            return;
+        }
         shownState = now;
 
         content.removeAllViews();
         if (s.optBoolean("phoneDeck")) {
             syncCard(deck);
+            homeDeckCard(s);
             return;
         }
         addFullDeck();
@@ -499,6 +819,30 @@ final class DeckView extends Panel {
         addAlerts(s.optJSONArray("alerts"));
         addMac(s);
         addApps(s.optJSONArray("apps"));
+    }
+
+    /**
+     * The home phone at the other end, in its own words: what it is called
+     * and how many of this phone's rides it holds.
+     */
+    private void homeDeckCard(JSONObject s) {
+        Context c = getContext();
+        LinearLayout card = Ui.card(c);
+        LinearLayout head = Ui.row(c);
+        head.addView(Ui.icon(c, Icons.SMARTPHONE, 16, Ui.TEXT_3));
+        head.addView(Ui.label(c, "HOME DECK"), Ui.left(c, Ui.weighted(), 8));
+        card.addView(head, Ui.matchWrap());
+        String name = s.optString("name");
+        TextView title = Ui.title(c, name.isEmpty() ? "Your home phone" : name);
+        title.setSingleLine(false);
+        card.addView(title, Ui.top(c, Ui.matchWrap(), 8));
+        if (s.has("rides")) {
+            int holds = s.optInt("rides");
+            card.addView(Ui.small(c, holds == 0 ? "Holds no rides from this phone yet."
+                    : "Holds " + rides(holds) + " from this phone.", Ui.TEXT_2),
+                    Ui.top(c, Ui.matchWrap(), 4));
+        }
+        content.addView(card, Ui.top(c, Ui.matchWrap(), 12));
     }
 
     /** This screen is a glance. The whole Deck, with every control it has, is one tap away. */

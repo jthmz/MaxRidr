@@ -365,6 +365,8 @@ final class Ui {
 
     /** Dot + caps label on a tinted pill; the colour is the status. */
     static final class Pill extends LinearLayout {
+        private String shown;
+        private int shownColor;
         private final View dot;
         private final TextView text;
 
@@ -384,6 +386,11 @@ final class Ui {
         }
 
         void set(String status, int color) {
+            // Screens that poll set the same status again and again. Only a change is
+            // drawn, so a screen left on show is not laid out afresh every second.
+            if (status.equals(shown) && color == shownColor) return;
+            shown = status;
+            shownColor = color;
             text.setText(status);
             text.setTextColor(color);
             // A neutral caption (a count, say) is not a status: no dot, no tint.

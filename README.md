@@ -84,6 +84,34 @@ On the home phone, the **Ride inbox** shows completed rides newest first. Tap a 
 for its route and recorded numbers. If Wi-Fi drops, the next sync checks which files
 arrived and retries the missing ones. Each completed ride appears once.
 
+### What auto-sync does without being asked
+
+A ride goes home when it is saved, when the riding phone joins a network, and
+when the system next has the phone on Wi-Fi with the app not running. A try
+that could not finish is made again by the system: after two minutes, then
+twice as long each time. Joining or leaving a network starts those waits over.
+A Deck that keeps refusing (its drive is full, say) is asked at those waits,
+not in a loop.
+
+- **It says so.** With the app off screen, rides that reach home leave a
+  silent notification ("3 rides are home"), and the home screen says it once
+  the next time it is in front. The Deck screen's auto-sync card says what is
+  home, what is waiting, and why when the Deck would not take a ride.
+- **Both ends agree.** A home phone tells a riding phone its own name and how
+  many of that phone's rides it holds. Fewer than the riding phone has sent
+  (a new home phone, or one that was wiped) shows as "missing at home", with
+  **Send them again**. Rides the home phone still holds do not travel twice.
+  The same is under **Deck connection → Send every ride again**.
+- **A Deck that moved.** If the home phone was handed a new address, the
+  riding phone asks the other addresses on that network, off screen too, but
+  only on the network the Deck was last seen on.
+- **The home phone's side.** It lists the riding phones it lets in, with what
+  each has sent and when it last synced. **Remove this phone** stops its key
+  working and can be undone; its rides stay. When the code is used, the sheet
+  closes and the screen says which phone paired. A ride that lands while
+  nobody is looking leaves a silent notification. A phone that puts background
+  apps to sleep is asked once, on that screen, to let the receiver run.
+
 The inbox also offers optional PayPal support, with a QR code for a second phone.
 Riders can also donate from Settings. PayPal handles the amount and checkout.
 

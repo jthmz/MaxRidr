@@ -152,7 +152,7 @@ final class RideDetailPanel extends Panel {
         }
         boolean onMac = RideStore.ON_MAC.equals(r.optString("deck"));
         if (onMac || Deck.get(c).everLinked()) {
-            addMeta(meta, "Mac", onMac ? "Sent" : "Waiting to send", true);
+            addMeta(meta, "Deck", onMac ? "Sent" : "Waiting to send", true);
         }
         addMeta(meta, "File", file, true);
         content.addView(meta, Ui.top(c, Ui.matchWrap(), 12));

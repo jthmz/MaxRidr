@@ -84,8 +84,10 @@ final class Snack {
         }
 
         // Normally along the bottom. A sheet keeps its buttons there, so a
-        // message that arrives while one is open goes to the top instead.
-        final boolean atTop = Sheet.current() != null;
+        // message that arrives while one is open goes to the top instead. A
+        // sheet that is closing is as good as gone: what is said as it goes,
+        // such as how the thing it asked for went, belongs where messages go.
+        final boolean atTop = Sheet.up();
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 atTop ? Gravity.TOP : Gravity.BOTTOM);

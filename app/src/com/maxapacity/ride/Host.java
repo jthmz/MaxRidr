@@ -30,6 +30,12 @@ interface Host {
     /** The Deck link: pair with the code, or see why it is out of reach. */
     void editDeckConnection();
 
+    /**
+     * Asks the phone to let the app leave notices, if it has not been asked.
+     * Rides that go home or come in with the app off screen are told that way.
+     */
+    void allowNotices();
+
     /** The whole Deck, as the Car Thing shows it, over whatever screen is open. */
     void showFullDeck();
 

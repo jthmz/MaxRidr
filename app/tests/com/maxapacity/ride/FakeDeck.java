@@ -48,7 +48,11 @@ final class FakeDeck {
   volatile String code;
   volatile String key;
   volatile boolean uploads = true;
+  /** The drive the Deck files rides on is full or unplugged: nothing more can be taken. */
+  volatile boolean full;
   volatile int puts;
+  /** How many times a file was offered and turned away for want of room. */
+  volatile int turnedAway;
 
   FakeDeck(boolean wantsKey) throws IOException {
     this.wantsKey = wantsKey;
@@ -166,6 +170,10 @@ final class FakeDeck {
       }
       if (stored.containsKey(name) && stored.get(name).length == body.length) {
         return new Object[] {200, "{\"ok\":true,\"saved\":false,\"why\":\"already here\"}"};
+      }
+      if (full) {
+        turnedAway++;
+        return new Object[] {507, "{\"ok\":false,\"why\":\"the offload drive is full\"}"};
       }
       puts++;
       stored.put(name, body);

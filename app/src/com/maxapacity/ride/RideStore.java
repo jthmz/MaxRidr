@@ -51,7 +51,21 @@ final class RideStore {
         }
     }
 
+    /** Goes up each time the list of rides is written. */
+    private static int saves;
+
+    /**
+     * A number that changes whenever the list of rides has been written, by
+     * the app or by anything else, so a count made from the list can be kept
+     * until it has.
+     */
+    static long stamp(Context c) {
+        File f = indexFile(c);
+        return (saves * 1000003L) ^ (f.lastModified() * 31 + f.length());
+    }
+
     private static void save(Context c, JSONArray rides) {
+        saves++;
         File f = indexFile(c);
         File tmp = new File(f.getPath() + ".tmp");
         try {
@@ -204,6 +218,24 @@ final class RideStore {
     /** The Mac has this ride: it is not offered to the Deck again. */
     static void setOnMac(Context c, String file) {
         mark(c, file, "deck", ON_MAC);
+    }
+
+    /**
+     * Forgets which rides the Deck has, so every one is offered to it again.
+     * For a Deck that has lost some: it says which it still holds, and those
+     * are marked again without travelling.
+     */
+    static void forgetOnMac(Context c) {
+        JSONArray rides = load(c);
+        boolean changed = false;
+        for (int i = 0; i < rides.length(); i++) {
+            JSONObject r = rides.optJSONObject(i);
+            if (r != null && r.has("deck")) {
+                r.remove("deck");
+                changed = true;
+            }
+        }
+        if (changed) save(c, rides);
     }
 
     private static void mark(Context c, String file, String key, String value) {

@@ -155,7 +155,7 @@ final class SettingsPanel extends Panel {
                 break;
             default:
                 deckDetail = deck.everLinked() ? "Out of reach. It links again at home"
-                        : "Your Mac's desk dashboard";
+                        : "Sends your rides home by themselves";
                 deckAction = deck.everLinked() ? "" : "Set up";
                 break;
         }
