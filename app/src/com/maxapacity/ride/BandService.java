@@ -286,7 +286,7 @@ public final class BandService extends Service
     @Override
     public void onSensorChanged(SensorEvent event) {
         if (event == null || event.sensor == null) return;
-        int type = event.sensor.type;
+        int type = event.sensor.getType();
         if (type != Sensor.TYPE_ROTATION_VECTOR
                 && type != Sensor.TYPE_GEOMAGNETIC_ROTATION_VECTOR) {
             return;
