@@ -1,0 +1,16 @@
+{
+  "name": "maxapacity-band11",
+  "version": "1.0.0",
+  "description": "MAXAPACITY Ride Always-On Navigation & Telemetry QuickApp for Xiaomi Smart Band 11 (Xiaomi Vela)",
+  "private": true,
+  "scripts": {
+    "start": "aiot-toolkit start",
+    "build": "aiot-toolkit build",
+    "release": "aiot-toolkit release",
+    "resign": "aiot-toolkit resign",
+    "test": "node scripts/test-protocol.mjs"
+  },
+  "devDependencies": {
+    "aiot-toolkit": "^2.0.0"
+  }
+}

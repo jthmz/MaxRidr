@@ -1,0 +1,853 @@
+<template>
+  <stack class="root">
+    <!-- Layer 1: Full-bleed edge-to-edge 212x520 map raster (double-buffered) -->
+    <image class="map-image" src="{{mapSrc}}"></image>
+
+    <!-- Layer 2: Rider accuracy/pulse ring + rotated Voltage Yellow chevron -->
+    <div
+      if="{{showRider}}"
+      class="rider-ring"
+      style="left: {{ringLeft}}px; top: {{ringTop}}px; width: {{ringSize}}px; height: {{ringSize}}px; border-radius: {{ringRadius}}px;"
+    ></div>
+    <image
+      if="{{showRider}}"
+      class="rider-arrow"
+      src="/common/rider_arrow.png"
+      style="left: {{arrowLeft}}px; top: {{arrowTop}}px; transform: rotate({{arrowDeg}}deg);"
+    ></image>
+
+    <!-- Layer 3: Waiting / Connecting overlay before first live map frame -->
+    <div if="{{!hasMap}}" class="waiting-wrap" onclick="onTapRefresh">
+      <div class="waiting-card">
+        <div class="waiting-accent-bar"></div>
+        <div class="waiting-header">
+          <div class="status-dot" style="background-color: {{connDotColor}};"></div>
+          <text class="waiting-brand">MAXAPACITY</text>
+        </div>
+        <text class="waiting-sub">FREE-RIDE NAV</text>
+        <text class="waiting-status">{{connStatusText}}</text>
+        <text class="waiting-tip">{{waitingTip}}</text>
+      </div>
+    </div>
+
+    <!-- Layer 4: Top pill-safe translucent HUD (y >= 46px) -->
+    <div class="top-hud" onclick="onTapRefresh">
+      <div class="hud-brand-row">
+        <div class="conn-dot" style="background-color: {{connDotColor}};"></div>
+        <text class="hud-brand">MAXAPACITY</text>
+      </div>
+
+      <div class="speed-row">
+        <text class="speed-value">{{speedDisplay}}</text>
+        <text class="speed-unit">{{speedUnit}}</text>
+      </div>
+
+      <div class="hud-cue-row">
+        <div
+          if="{{hasBikeTelemetry}}"
+          class="bms-badge"
+          style="background-color: {{bmsBgColor}}; border-color: {{bmsBorderColor}};"
+        >
+          <text class="bms-badge-text" style="color: {{bmsTextColor}};">{{bmsText}}</text>
+        </div>
+        <div elif="{{hasTurn}}" class="turn-badge">
+          <text class="turn-badge-text">{{turnBannerText}}</text>
+        </div>
+        <div else class="mode-badge">
+          <text class="mode-badge-text">{{modeLabel}}</text>
+        </div>
+      </div>
+
+      <div if="{{hasBikeTelemetry && hasTurn}}" class="turn-badge">
+        <text class="turn-badge-text">{{turnBannerText}}</text>
+      </div>
+      <text else class="road-name">{{roadDisplay}}</text>
+    </div>
+
+    <!-- Layer 5: Bottom pill-safe translucent control bar (bottom: 48px) -->
+    <div class="bottom-bar">
+      <div class="ctrl-btn" onclick="onZoomOut">
+        <text class="ctrl-symbol">-</text>
+      </div>
+      <div class="ctrl-btn" onclick="onZoomIn">
+        <text class="ctrl-symbol">+</text>
+      </div>
+      <div class="{{headingUp ? 'ctrl-btn ctrl-btn-hdg-active' : 'ctrl-btn'}}" onclick="onToggleHeading">
+        <text class="{{headingUp ? 'ctrl-label ctrl-label-dark' : 'ctrl-label'}}">{{headingUp ? 'HDG' : 'N-UP'}}</text>
+      </div>
+      <div class="{{keepScreenOn ? 'ctrl-btn ctrl-btn-aod-active' : 'ctrl-btn'}}" onclick="onToggleKeepOn">
+        <text class="{{keepScreenOn ? 'ctrl-label ctrl-label-dark' : 'ctrl-label'}}">AOD</text>
+      </div>
+    </div>
+  </stack>
+</template>
+
+<script>
+import interconnect from '@system.interconnect'
+import file from '@system.file'
+import brightness from '@system.brightness'
+import vibrator from '@system.vibrator'
+import {
+  BAND_WIDTH,
+  BAND_HEIGHT,
+  FrameAssembler,
+  projectGeoToPixel,
+  makeEnvelope,
+  parseEnvelope,
+  formatTelemetry
+} from '../../common/protocol.js'
+
+const BUFFER_A_URI = 'internal://files/map_a.png'
+const BUFFER_B_URI = 'internal://files/map_b.png'
+const PLACEHOLDER_MAP = '/common/placeholder_map.png'
+const ARROW_HALF = 14
+const MIN_ZOOM = 13
+const MAX_ZOOM = 18
+
+const TURN_GLYPHS = {
+  left: '<',
+  right: '>',
+  straight: '^',
+  uturn: 'U',
+  arrive: '*'
+}
+
+export default {
+  private: {
+    mapSrc: PLACEHOLDER_MAP,
+    hasMap: false,
+    connected: false,
+    connDotColor: '#FFEA19',
+    connStatusText: 'CONNECTING...',
+    waitingTip: 'Open MAXAPACITY on phone',
+
+    // Navigation & telemetry HUD state
+    speedDisplay: '0',
+    speedUnit: 'MPH',
+    roadDisplay: 'Free Ride',
+    modeLabel: 'FREE RIDE',
+    hasTurn: false,
+    turnBannerText: '',
+    hasBikeTelemetry: false,
+    bmsText: '',
+    bmsTextColor: '#1FE0FA',
+    bmsBgColor: 'rgba(31, 224, 250, 0.14)',
+    bmsBorderColor: 'rgba(31, 224, 250, 0.72)',
+
+    // Control bar toggles
+    zoom: 16,
+    headingUp: true,
+    keepScreenOn: true,
+
+    // Rider marker geometry
+    showRider: true,
+    arrowLeft: 92, // 106 - 14
+    arrowTop: 326, // 340 - 14
+    arrowDeg: 0,
+    ringSize: 44,
+    ringRadius: 22,
+    ringLeft: 84, // 106 - 22
+    ringTop: 318 // 340 - 22
+  },
+
+  onInit() {
+    this._seq = 0
+    this._assembler = new FrameAssembler()
+    this._anchor = null
+    this._lastPos = null
+    this._activeSlot = ''
+    this._lastTurnKey = ''
+    this._conn = null
+
+    this._applyKeepScreenOn(true)
+    this._bindInterconnect()
+  },
+
+  onDestroy() {
+    this._applyKeepScreenOn(false)
+    this._unbindInterconnect()
+    this._deleteFileQuietly(BUFFER_A_URI)
+    this._deleteFileQuietly(BUFFER_B_URI)
+  },
+
+  _nextSeq() {
+    this._seq += 1
+    return this._seq
+  },
+
+  _applyKeepScreenOn(enabled) {
+    this.keepScreenOn = !!enabled
+    try {
+      brightness.setKeepScreenOn({
+        keepScreenOn: this.keepScreenOn,
+        fail: (data, code) => {
+          console.warn('[MAXAPACITY] setKeepScreenOn failed:', code, data)
+        }
+      })
+    } catch (err) {
+      console.warn('[MAXAPACITY] brightness unavailable:', err)
+    }
+  },
+
+  _vibrateShort() {
+    try {
+      vibrator.vibrate({ mode: 'short' })
+    } catch (_err) {
+      // Non-fatal if vibrator is unavailable
+    }
+  },
+
+  _deleteFileQuietly(uri) {
+    if (!uri) return
+    try {
+      file.delete({
+        uri,
+        fail: () => {}
+      })
+    } catch (_err) {
+      // Ignore cleanup errors
+    }
+  },
+
+  _bindInterconnect() {
+    try {
+      const conn = interconnect.instance()
+      this._conn = conn
+
+      conn.onopen = () => {
+        this._setConnected(true)
+        this._vibrateShort()
+        this._sendHelloAck()
+      }
+
+      conn.onclose = () => {
+        this._setConnected(false)
+        this.connStatusText = 'PHONE LINK LOST'
+        this.waitingTip = 'Waiting for reconnect...'
+      }
+
+      conn.onerror = () => {
+        this._setConnected(false)
+        this.connStatusText = 'LINK ERROR'
+        this.waitingTip = 'Check Bluetooth / Mi Fitness'
+      }
+
+      conn.onmessage = (evt) => {
+        const raw = evt && evt.data !== undefined ? evt.data : evt
+        this._handleIncoming(raw)
+      }
+
+      if (typeof conn.getReadyState === 'function') {
+        conn.getReadyState({
+          success: (data) => {
+            if (data && data.status === 1) {
+              this._setConnected(true)
+              this._sendHelloAck()
+            } else {
+              this._setConnected(false)
+            }
+          },
+          fail: () => {
+            this._setConnected(false)
+          }
+        })
+      }
+    } catch (err) {
+      console.error('[MAXAPACITY] interconnect init error:', err)
+      this._setConnected(false)
+      this.connStatusText = 'LINK UNAVAILABLE'
+    }
+  },
+
+  _unbindInterconnect() {
+    if (!this._conn) return
+    this._conn.onopen = null
+    this._conn.onclose = null
+    this._conn.onerror = null
+    this._conn.onmessage = null
+    this._conn = null
+  },
+
+  _setConnected(isConnected) {
+    this.connected = !!isConnected
+    if (this.connected) {
+      this.connDotColor = '#1FE0FA'
+      this.connStatusText = this.hasMap ? 'LINK LIVE' : 'SYNCING MAP...'
+      this.waitingTip = 'Connected · Awaiting first frame'
+    } else {
+      this.connDotColor = '#FFEA19'
+      if (!this.hasMap) {
+        this.connStatusText = 'WAITING FOR PHONE'
+        this.waitingTip = 'Open MAXAPACITY on phone'
+      }
+    }
+  },
+
+  _sendEnvelope(type, payload) {
+    if (!this._conn) return
+    const env = makeEnvelope(type, this._nextSeq(), payload)
+    try {
+      this._conn.send({
+        data: JSON.stringify(env),
+        fail: (data, code) => {
+          console.warn('[MAXAPACITY] send failed:', type, code, data)
+        }
+      })
+    } catch (err) {
+      console.warn('[MAXAPACITY] send exception:', type, err)
+    }
+  },
+
+  _sendHelloAck() {
+    this._sendEnvelope('HELLO_ACK', {
+      ok: true,
+      model: 'xiaomi_band_11',
+      w: BAND_WIDTH,
+      h: BAND_HEIGHT,
+      keepOn: this.keepScreenOn,
+      zoom: this.zoom,
+      hu: this.headingUp
+    })
+  },
+
+  _sendCommand(cmd) {
+    this._sendEnvelope('CMD', { cmd })
+  },
+
+  _handleIncoming(raw) {
+    const msg = parseEnvelope(raw)
+    if (!msg) return
+
+    if (!this.connected) {
+      this._setConnected(true)
+    }
+
+    switch (msg.t) {
+      case 'HELLO':
+        this._vibrateShort()
+        this._sendHelloAck()
+        break
+
+      case 'MAP_BEGIN': {
+        const res = this._assembler.begin(msg.p)
+        if (!res.ok) {
+          this._sendEnvelope('MAP_ACK', {
+            fid: res.fid,
+            ok: false,
+            missing: [],
+            err: res.err
+          })
+        }
+        break
+      }
+
+      case 'MAP_CHUNK': {
+        const res = this._assembler.addChunk(msg.p)
+        if (!res.ok && res.err === 'frame_too_large') {
+          this._sendEnvelope('MAP_ACK', {
+            fid: res.fid,
+            ok: false,
+            missing: [],
+            err: 'frame_too_large'
+          })
+        }
+        break
+      }
+
+      case 'MAP_END':
+        this._handleMapEnd(msg.p)
+        break
+
+      case 'POS':
+        this._handlePos(msg.p)
+        break
+
+      case 'PING':
+        this._sendEnvelope('PONG', { nonce: msg.p.nonce })
+        break
+
+      default:
+        break
+    }
+  },
+
+  _handleMapEnd(payload) {
+    const res = this._assembler.finish(payload)
+    if (!res.ok) {
+      const ack = {
+        fid: res.fid,
+        ok: false,
+        missing: res.missing || []
+      }
+      if (!res.missing || res.missing.length === 0) {
+        ack.err = res.err || 'crc_mismatch'
+      }
+      this._sendEnvelope('MAP_ACK', ack)
+      return
+    }
+
+    // Double-buffered swap: write to inactive path, swap <image src>, delete old buffer
+    const nextSlot = this._activeSlot === 'a' ? 'b' : 'a'
+    const nextUri = nextSlot === 'a' ? BUFFER_A_URI : BUFFER_B_URI
+    const prevUri =
+      this._activeSlot === 'a'
+        ? BUFFER_A_URI
+        : this._activeSlot === 'b'
+          ? BUFFER_B_URI
+          : ''
+
+    file.writeArrayBuffer({
+      uri: nextUri,
+      buffer: res.bytes,
+      success: () => {
+        const anchor = res.anchor
+          ? Object.assign({}, res.anchor, { w: res.w, h: res.h })
+          : null
+
+        this._anchor = anchor
+        this._activeSlot = nextSlot
+        this.mapSrc = nextUri
+        this.hasMap = true
+        this.connStatusText = 'LINK LIVE'
+
+        if (anchor) {
+          if (typeof anchor.zoom === 'number') {
+            this.zoom = anchor.zoom
+          }
+          if (typeof anchor.hu === 'boolean') {
+            this.headingUp = anchor.hu
+          }
+        }
+
+        if (this._lastPos && anchor) {
+          this._updateRiderProjection(
+            this._lastPos.lat,
+            this._lastPos.lon,
+            this._lastPos.hdg,
+            this._lastPos.acc
+          )
+        } else if (anchor) {
+          const rx = typeof anchor.rx === 'number' ? anchor.rx : BAND_WIDTH / 2
+          const ry = typeof anchor.ry === 'number' ? anchor.ry : 340
+          this._placeRiderPixel(rx, ry, 0, 5)
+        }
+
+        this._sendEnvelope('MAP_ACK', {
+          fid: res.fid,
+          ok: true,
+          missing: []
+        })
+
+        if (prevUri && prevUri !== nextUri) {
+          this._deleteFileQuietly(prevUri)
+        }
+      },
+      fail: (data, code) => {
+        console.error('[MAXAPACITY] writeArrayBuffer failed:', code, data)
+        this._sendEnvelope('MAP_ACK', {
+          fid: res.fid,
+          ok: false,
+          missing: [],
+          err: 'write_failed'
+        })
+      }
+    })
+  },
+
+  _handlePos(p) {
+    this._lastPos = p
+
+    // Speed readout & unit (default MPH, honors p.unit e.g. "mph" or "km/h")
+    const spd = typeof p.spd === 'number' && !isNaN(p.spd) ? Math.max(0, p.spd) : 0
+    this.speedDisplay = spd < 10 && spd > 0 ? spd.toFixed(1) : String(Math.round(spd))
+
+    // Live Bike ANT BMS + Fardriver telemetry pill
+    const telemetry = formatTelemetry(p)
+    this.speedUnit = telemetry.speedUnit
+    this.hasBikeTelemetry = telemetry.hasBikeTelemetry
+    this.bmsText = telemetry.bmsText
+    this.bmsTextColor = telemetry.bmsTextColor
+    this.bmsBgColor = telemetry.bmsBgColor
+    this.bmsBorderColor = telemetry.bmsBorderColor
+
+    // Street name
+    if (typeof p.road === 'string' && p.road.trim().length > 0) {
+      this.roadDisplay = p.road.trim()
+    } else {
+      this.roadDisplay = p.mode === 'route' ? 'On Route' : 'Free Ride'
+    }
+
+    // Free-Ride badge vs optional turn banner
+    if (p.turn && typeof p.turn === 'object') {
+      const glyph = TURN_GLYPHS[p.turn.icon] || '^'
+      const distVal = typeof p.turn.dist === 'number' ? Math.round(p.turn.dist) : 0
+      const distStr =
+        distVal >= 1000
+          ? (distVal / 1000).toFixed(1) + 'km'
+          : distVal > 0
+            ? distVal + 'm'
+            : ''
+      const label = p.turn.text ? String(p.turn.text) : ''
+      this.turnBannerText = [glyph, distStr, label].filter(Boolean).join(' ')
+      this.hasTurn = true
+
+      const turnKey = (p.turn.icon || '') + '|' + label
+      if (turnKey !== this._lastTurnKey) {
+        this._lastTurnKey = turnKey
+        this._vibrateShort()
+      }
+    } else {
+      this.hasTurn = false
+      this.turnBannerText = ''
+      this._lastTurnKey = ''
+      this.modeLabel = p.mode === 'route' ? 'ROUTE' : 'FREE RIDE'
+    }
+
+    // Project GPS position onto cached map anchor
+    if (
+      this._anchor &&
+      typeof p.lat === 'number' &&
+      typeof p.lon === 'number'
+    ) {
+      this._updateRiderProjection(p.lat, p.lon, p.hdg, p.acc)
+    }
+  },
+
+  _updateRiderProjection(lat, lon, hdg, acc) {
+    const proj = projectGeoToPixel(this._anchor, lat, lon, hdg)
+    this.showRider = proj.inBounds
+    if (proj.inBounds) {
+      this._placeRiderPixel(proj.px, proj.py, proj.arrowDeg, acc)
+    }
+  },
+
+  _placeRiderPixel(px, py, arrowDeg, acc) {
+    const mpp =
+      this._anchor && this._anchor.mpp > 0 ? this._anchor.mpp : 1.2
+    const accMeters = typeof acc === 'number' && acc > 0 ? acc : 5
+    const rawRing = Math.round((accMeters / mpp) * 2)
+    const clampedRing = Math.max(36, Math.min(72, rawRing))
+    const halfRing = Math.round(clampedRing / 2)
+
+    this.arrowLeft = Math.round(px - ARROW_HALF)
+    this.arrowTop = Math.round(py - ARROW_HALF)
+    this.arrowDeg = Math.round(arrowDeg)
+
+    this.ringSize = clampedRing
+    this.ringRadius = halfRing
+    this.ringLeft = Math.round(px - halfRing)
+    this.ringTop = Math.round(py - halfRing)
+    this.showRider = true
+  },
+
+  // Bottom pill-safe control handlers
+  onZoomOut() {
+    if (this.zoom > MIN_ZOOM) {
+      this.zoom -= 1
+    }
+    this._sendCommand('zoom_out')
+  },
+
+  onZoomIn() {
+    if (this.zoom < MAX_ZOOM) {
+      this.zoom += 1
+    }
+    this._sendCommand('zoom_in')
+  },
+
+  onToggleHeading() {
+    this.headingUp = !this.headingUp
+    this._sendCommand('toggle_heading')
+  },
+
+  onToggleKeepOn() {
+    this._applyKeepScreenOn(!this.keepScreenOn)
+    this._sendCommand('toggle_keep_on')
+  },
+
+  onTapRefresh() {
+    if (this.connected) {
+      this._sendCommand('refresh_map')
+    }
+  }
+}
+</script>
+
+<style>
+/* MAXAPACITY V4 Race-Team x Tron Neo-Chrome (Band 11 212x520 Pill) */
+.root {
+  width: 212px;
+  height: 520px;
+  background-color: #131316;
+}
+
+.map-image {
+  width: 212px;
+  height: 520px;
+  object-fit: cover;
+}
+
+.rider-ring {
+  position: absolute;
+  background-color: rgba(31, 224, 250, 0.16);
+  border-width: 2px;
+  border-color: rgba(31, 224, 250, 0.65);
+}
+
+.rider-arrow {
+  position: absolute;
+  width: 28px;
+  height: 28px;
+}
+
+/* Waiting overlay centered in pill safe zone */
+.waiting-wrap {
+  position: absolute;
+  left: 16px;
+  top: 204px;
+  width: 180px;
+  align-items: center;
+  justify-content: center;
+}
+
+.waiting-card {
+  width: 180px;
+  padding: 12px 12px 14px 12px;
+  border-radius: 10px;
+  background-color: rgba(19, 19, 22, 0.92);
+  border-width: 1px;
+  border-color: #303036;
+  flex-direction: column;
+  align-items: center;
+}
+
+.waiting-accent-bar {
+  width: 152px;
+  height: 2px;
+  margin-bottom: 10px;
+  background: linear-gradient(90deg, #ffea19 0%, #1fe0fa 100%);
+}
+
+.waiting-header {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 3px;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 4px;
+  margin-right: 6px;
+}
+
+.waiting-brand {
+  font-size: 16px;
+  font-weight: bold;
+  color: #ffea19;
+  letter-spacing: 2px;
+}
+
+.waiting-sub {
+  font-size: 10px;
+  font-weight: bold;
+  color: #1fe0fa;
+  letter-spacing: 1px;
+  margin-bottom: 8px;
+}
+
+.waiting-status {
+  font-size: 12px;
+  font-weight: bold;
+  color: #f8f6f2;
+  text-align: center;
+  margin-bottom: 3px;
+}
+
+.waiting-tip {
+  font-size: 10px;
+  color: #e0e8ec;
+  text-align: center;
+}
+
+/* Top pill-safe translucent HUD (starts at top: 46px inside Band 11 cap) */
+.top-hud {
+  position: absolute;
+  left: 20px;
+  top: 46px;
+  width: 172px;
+  padding: 7px 10px 8px 10px;
+  border-radius: 10px;
+  background-color: rgba(19, 19, 22, 0.88);
+  border-width: 1px;
+  border-color: #303036;
+  flex-direction: column;
+  align-items: center;
+}
+
+.hud-brand-row {
+  width: 152px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 1px;
+}
+
+.conn-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 3px;
+  margin-right: 5px;
+}
+
+.hud-brand {
+  font-size: 9px;
+  font-weight: bold;
+  color: #ffea19;
+  letter-spacing: 2px;
+}
+
+.speed-row {
+  flex-direction: row;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.speed-value {
+  font-size: 36px;
+  font-weight: bold;
+  color: #ffea19;
+  line-height: 38px;
+}
+
+.speed-unit {
+  font-size: 10px;
+  font-weight: bold;
+  color: #e0e8ec;
+  margin-left: 4px;
+  margin-bottom: 5px;
+  letter-spacing: 1px;
+}
+
+.hud-cue-row {
+  width: 152px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  margin-top: 2px;
+  margin-bottom: 3px;
+}
+
+.mode-badge {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background-color: rgba(31, 224, 250, 0.14);
+  border-width: 1px;
+  border-color: rgba(31, 224, 250, 0.72);
+}
+
+.mode-badge-text {
+  font-size: 10px;
+  font-weight: bold;
+  color: #1fe0fa;
+  letter-spacing: 1px;
+}
+
+.bms-badge {
+  max-width: 148px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border-width: 1px;
+}
+
+.bms-badge-text {
+  font-size: 10px;
+  font-weight: bold;
+  letter-spacing: 0.5px;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.turn-badge {
+  max-width: 148px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background-color: rgba(31, 224, 250, 0.22);
+  border-width: 1px;
+  border-color: #1fe0fa;
+}
+
+.turn-badge-text {
+  font-size: 10px;
+  font-weight: bold;
+  color: #1fe0fa;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.road-name {
+  width: 152px;
+  font-size: 12px;
+  font-weight: bold;
+  color: #f8f6f2;
+  text-align: center;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+/* Bottom pill-safe translucent control bar (bottom: 48px -> top: 416px, height: 56px) */
+.bottom-bar {
+  position: absolute;
+  left: 16px;
+  top: 416px;
+  width: 180px;
+  height: 56px;
+  padding: 6px;
+  border-radius: 12px;
+  background-color: rgba(19, 19, 22, 0.9);
+  border-width: 1px;
+  border-color: #303036;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ctrl-btn {
+  width: 39px;
+  height: 44px;
+  border-radius: 6px;
+  background-color: #1b1b1e;
+  border-width: 1px;
+  border-color: #303036;
+  align-items: center;
+  justify-content: center;
+}
+
+.ctrl-btn-hdg-active {
+  background-color: #ffea19;
+  border-color: #ffea19;
+}
+
+.ctrl-btn-aod-active {
+  background-color: #1fe0fa;
+  border-color: #1fe0fa;
+}
+
+.ctrl-symbol {
+  font-size: 20px;
+  font-weight: bold;
+  color: #f8f6f2;
+}
+
+.ctrl-label {
+  font-size: 10px;
+  font-weight: bold;
+  color: #e0e8ec;
+  letter-spacing: 0.5px;
+}
+
+.ctrl-label-dark {
+  color: #0b0b14;
+}
+</style>

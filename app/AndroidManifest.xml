@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Strava, Copilot, and the Deck on the local network (plain HTTP,
          hence usesCleartextTraffic below). -->
@@ -139,6 +140,11 @@
             android:name=".RideService"
             android:exported="false"
             android:foregroundServiceType="location" />
+
+        <service
+            android:name=".BandService"
+            android:exported="false"
+            android:foregroundServiceType="location|connectedDevice" />
 
         <service
             android:name=".ChopService"

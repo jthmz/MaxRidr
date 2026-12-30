@@ -82,4 +82,13 @@ interface Host {
 
     /** Runs {@code then} once Bluetooth permission is held; explains if refused. */
     void withBluetooth(Runnable then);
+
+    /** Runs {@code then} once location permission is held; explains if refused. */
+    void withLocation(Runnable then);
+
+    /** Pick a Mi Fitness log or archive containing the Band 11 encryptKey. */
+    void pickBandLog();
+
+    /** Pick a custom Band 11 QuickApp (.rpk) file to sideload. */
+    void pickBandRpk();
 }

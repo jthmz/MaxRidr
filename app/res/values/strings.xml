@@ -6,4 +6,6 @@
     <string name="chop_channel">Flashlight gesture</string>
     <string name="chop_active">Chop twice for flashlight is on</string>
     <string name="crash_channel">Crash alert</string>
+    <string name="band_channel">Band live map</string>
+    <string name="band_active">Streaming live map to Band</string>
 </resources>
