@@ -434,15 +434,26 @@ public class BandTest {
         assertEquals(2, emptyFields.size());
         assertEquals(0, emptyFields.get(1).bytesValue.length);
 
-        // 2. encodeTpaMessage preserves raw binary fingerprint in field 2 + payload in field 3
+        // 2. encodeTpaMessage wraps nested BasicInfo (field 1) + content (field 2)
         byte[] msgPayload = "{\"v\":1,\"t\":\"HELLO\"}".getBytes(StandardCharsets.UTF_8);
         byte[] tpaMsg = XiaomiBandSpp.encodeTpaMessage(
                 XiaomiBandSpp.BAND_APP_PACKAGE, rawFp, msgPayload);
         List<XiaomiBandSpp.ProtoField> msgFields = XiaomiBandSpp.parseProtoFields(tpaMsg);
-        assertEquals(3, msgFields.size());
-        assertEquals(XiaomiBandSpp.BAND_APP_PACKAGE, msgFields.get(0).asString());
-        assertArrayEquals(rawFp, msgFields.get(1).bytesValue);
-        assertArrayEquals(msgPayload, msgFields.get(2).bytesValue);
+        assertEquals(2, msgFields.size());
+        assertEquals(1, msgFields.get(0).fieldNumber);
+        List<XiaomiBandSpp.ProtoField> nestedBasic = XiaomiBandSpp.parseProtoFields(msgFields.get(0).bytesValue);
+        assertEquals(XiaomiBandSpp.BAND_APP_PACKAGE, nestedBasic.get(0).asString());
+        assertArrayEquals(rawFp, nestedBasic.get(1).bytesValue);
+        assertEquals(2, msgFields.get(1).fieldNumber);
+        assertArrayEquals(msgPayload, msgFields.get(1).bytesValue);
+
+        // Wrap in ThirdpartyApp.9 (tag 0x4A) and verify extractAppMessageJson round-trips
+        ByteArrayOutputStream tpa9 = new ByteArrayOutputStream();
+        tpa9.write(0x4A);
+        tpa9.write(tpaMsg.length);
+        tpa9.write(tpaMsg, 0, tpaMsg.length);
+        assertEquals("{\"v\":1,\"t\":\"HELLO\"}",
+                XiaomiBandSpp.extractAppMessageJson(tpa9.toByteArray()));
 
         // 3. findFingerprintInProtoTree extracts raw 20-byte binary fingerprint from nested 20/0 list
         byte[] otherApp = XiaomiBandSpp.encodeBasicInfo("com.xiaomi.weather",
@@ -496,5 +507,65 @@ public class BandTest {
         assertEquals("D4:1B:81:6E:B5:10", XiaomiBandSpp.extractMacTail("D4:1B:81:6E:B5:10"));
         assertTrue("D4:1B:81:6E:B5:10".endsWith(
                 XiaomiBandSpp.extractMacTail("XX:XX:XX:XX:B5:10")));
+    }
+
+    @Test
+    public void exactWireProtocolForSppV1ThirdpartyAppAndMass() {
+        // 1. SPP v1 probe reply: BA DC FE 00 80 06 00 00 00 00 02 00 61 EF -> version 2
+        byte[] v1Frame = {
+                (byte) 0xBA, (byte) 0xDC, (byte) 0xFE,
+                0x00, (byte) 0x80, 0x06, 0x00,
+                0x00, 0x00, 0x00,
+                0x02, 0x00, 0x61,
+                (byte) 0xEF
+        };
+        assertEquals(2, XiaomiBandSpp.parseSppV1FrameVersion(v1Frame));
+
+        // 2. 20/1 AppInstaller.Request wrapped in ThirdpartyApp.2 with package_name, version_code, package_size
+        byte[] installTpa = XiaomiBandSpp.encodeTpaInstallRequest("com.maxapacity.ride", 114514, 56049);
+        List<XiaomiBandSpp.ProtoField> installOuter = XiaomiBandSpp.parseProtoFields(installTpa);
+        assertEquals(1, installOuter.size());
+        assertEquals(2, installOuter.get(0).fieldNumber);
+        List<XiaomiBandSpp.ProtoField> installReq = XiaomiBandSpp.parseProtoFields(installOuter.get(0).bytesValue);
+        assertEquals("com.maxapacity.ride", installReq.get(0).asString());
+        assertEquals(114514L, installReq.get(1).varintValue);
+        assertEquals(56049L, installReq.get(2).varintValue);
+
+        // 3. 20/4 LaunchInfo wrapped in ThirdpartyApp.6 { 1: BasicInfo, 2: uri }
+        byte[] fp = new byte[]{1, 2, 3, 4};
+        byte[] launchTpa = XiaomiBandSpp.encodeTpaLaunchApp("com.maxapacity.ride", fp, "com.maxapacity.ride");
+        List<XiaomiBandSpp.ProtoField> launchOuter = XiaomiBandSpp.parseProtoFields(launchTpa);
+        assertEquals(6, launchOuter.get(0).fieldNumber);
+        List<XiaomiBandSpp.ProtoField> launchInfo = XiaomiBandSpp.parseProtoFields(launchOuter.get(0).bytesValue);
+        assertEquals(1, launchInfo.get(0).fieldNumber);
+        assertEquals("com.maxapacity.ride", launchInfo.get(1).asString());
+
+        // 4. 20/7 PhoneAppStatus wrapped in ThirdpartyApp.8 { 1: BasicInfo, 2: status=1 }
+        byte[] statusTpa = XiaomiBandSpp.encodeTpaPhoneAppStatus("com.maxapacity.ride", fp, 1);
+        List<XiaomiBandSpp.ProtoField> statusOuter = XiaomiBandSpp.parseProtoFields(statusTpa);
+        assertEquals(8, statusOuter.get(0).fieldNumber);
+        List<XiaomiBandSpp.ProtoField> statusInner = XiaomiBandSpp.parseProtoFields(statusOuter.get(0).bytesValue);
+        assertEquals(1, statusInner.get(0).fieldNumber);
+        assertEquals(2, statusInner.get(1).fieldNumber);
+        assertEquals(1L, statusInner.get(1).varintValue);
+
+        // 5. MASS blob layout: [0x00][0x40][md5(16)][remLenLE32][slice][crc32(header+slice)LE32]
+        byte[] rpk = "fake-rpk-payload-bytes-for-mass-crc32-check".getBytes(StandardCharsets.UTF_8);
+        byte[] blob = XiaomiBandSpp.buildMassBlob(rpk, 0);
+        assertEquals(22 + rpk.length + 4, blob.length);
+        assertEquals(0x00, blob[0] & 0xFF);
+        assertEquals(0x40, blob[1] & 0xFF);
+        long expectedCrc = BandProtocol.crc32(Arrays.copyOf(blob, blob.length - 4));
+        long actualCrc = ((blob[blob.length - 4] & 0xFFL))
+                | ((blob[blob.length - 3] & 0xFFL) << 8)
+                | ((blob[blob.length - 2] & 0xFFL) << 16)
+                | ((blob[blob.length - 1] & 0xFFL) << 24);
+        assertEquals(expectedCrc, actualCrc);
+
+        // 6. 20/2 AppInstaller.Result wrapped in ThirdpartyApp.4 { 1: code }
+        byte[] resFail = new byte[]{0x22, 0x02, 0x08, 0x02}; // field 4 { field 1 = 2 (VERIFY_FAILED) }
+        assertEquals(2, XiaomiBandSpp.extractInstallResultCode(resFail));
+        byte[] resOk = new byte[]{0x22, 0x02, 0x08, 0x00}; // field 4 { field 1 = 0 (INSTALL_SUCCESS) }
+        assertEquals(0, XiaomiBandSpp.extractInstallResultCode(resOk));
     }
 }

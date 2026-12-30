@@ -61,12 +61,12 @@ final class BandMapRenderer {
             "https://a.basemaps.cartocdn.com/dark_all/%d/%d/%d.png";
     private static final String USER_AGENT = "MAXAPACITY-Ride/1.0";
 
-    // MAXAPACITY graphite + Tron Cyan + Voltage Yellow palette.
-    private static final int COLOR_BG = 0xFF0D0E12;
-    private static final int COLOR_GRID_MAJOR = 0x331FE0FA;
-    private static final int COLOR_GRID_MINOR = 0x181FE0FA;
-    private static final int COLOR_GRID_CROSS = 0x551FE0FA;
-    private static final int COLOR_BREADCRUMB = 0xFFFFEB1A;
+    // RideBand Obsidian + Electric Cyan palette.
+    private static final int COLOR_BG = 0xFF070A0F;
+    private static final int COLOR_GRID_MAJOR = 0x3300E5FF;
+    private static final int COLOR_GRID_MINOR = 0x1800E5FF;
+    private static final int COLOR_GRID_CROSS = 0x5500E5FF;
+    private static final int COLOR_BREADCRUMB = 0xFF00E5FF;
 
     private final File diskCacheDir;
     private final LruCache<String, Bitmap> memCache = new LruCache<>(MEM_CACHE_MAX_TILES);

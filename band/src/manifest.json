@@ -1,6 +1,6 @@
 {
   "package": "com.maxapacity.ride",
-  "name": "MAXAPACITY",
+  "name": "RideBand",
   "versionName": "1.0.0",
   "versionCode": 100,
   "minAPILevel": 1,
@@ -36,6 +36,6 @@
     }
   },
   "display": {
-    "backgroundColor": "#131316"
+    "backgroundColor": "#070A0F"
   }
 }

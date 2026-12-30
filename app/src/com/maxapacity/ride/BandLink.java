@@ -55,7 +55,7 @@ final class BandLink {
     private static final long DEMO_INTERVAL_MS = 1000L;
     private static final long CHUNK_PACING_MS = 10L;
     private static final int MAX_FRAME_RETRIES = 3;
-    private static final int MAX_LOGS = 40;
+    private static final int MAX_LOGS = 250;
     private static final int MAX_BREADCRUMB = 120;
     private static final int MAX_LOG_READ_BYTES = 16 * 1024 * 1024;
 
@@ -111,7 +111,7 @@ final class BandLink {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final List<Runnable> listeners = new ArrayList<>();
     private final ArrayDeque<String> logRing = new ArrayDeque<>(MAX_LOGS);
-    private final SimpleDateFormat logTime = new SimpleDateFormat("HH:mm:ss", Locale.US);
+    private final SimpleDateFormat logTime = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
     private final AtomicInteger seqCounter = new AtomicInteger(0);
     private final AtomicInteger frameIdCounter = new AtomicInteger(0);
 
@@ -244,7 +244,7 @@ final class BandLink {
                 installProgress = Math.max(0, Math.min(100, percent));
                 installStatus = status == null ? "" : status;
                 if (!installStatus.isEmpty()) {
-                    appendLog("RPK " + installProgress + "%: " + installStatus);
+                    appendLog("[Install] " + installProgress + "%: " + installStatus);
                 }
                 notifyListeners();
             }
@@ -372,7 +372,11 @@ final class BandLink {
                     env.put("ts", System.currentTimeMillis());
                     env.put("p", p);
                     spp.sendJson(env.toString());
-                } catch (Exception ignored) {
+                    appendLog("TX CMD: toggle_keep_on=" + (keepOn ? "ON" : "OFF"));
+                    notifyListeners();
+                } catch (Exception e) {
+                    appendLog("TX CMD error: " + e.getMessage());
+                    notifyListeners();
                 }
             });
         }
@@ -460,6 +464,7 @@ final class BandLink {
         String mergedName = !safeTrim(found.name).isEmpty() ? safeTrim(found.name) : deviceName;
         saveCredentials(mergedMac, mergedKey, mergedName);
         appendLog("Detected bonded Band: " + (mergedName.isEmpty() ? mergedMac : mergedName));
+        notifyListeners();
         return new XiaomiBandSpp.Credentials(mac, encryptKeyHex, deviceName);
     }
 
@@ -494,6 +499,7 @@ final class BandLink {
 
         saveCredentials(resolvedMac, resolvedKey, resolvedName);
         appendLog("Imported Mi Fitness credentials");
+        notifyListeners();
         return new XiaomiBandSpp.Credentials(mac, encryptKeyHex, deviceName);
     }
 
@@ -529,6 +535,7 @@ final class BandLink {
                 XiaomiBandSpp.Credentials creds = importMiFitnessBytes(bytes);
                 if (creds != null) {
                     appendLog("Imported from " + file.getName());
+                    notifyListeners();
                     return creds;
                 }
             } catch (IOException | SecurityException ignored) {
@@ -557,7 +564,9 @@ final class BandLink {
             notifyListeners();
             return;
         }
-        appendLog("Connecting to " + (targetName.isEmpty() ? targetMac : targetName));
+        appendLog("Connecting to " + (targetName.isEmpty()
+                ? targetMac : targetName + " (" + targetMac + ")"));
+        notifyListeners();
         try {
             spp.connect(targetMac, targetKey, targetName);
         } catch (RuntimeException e) {
@@ -570,6 +579,7 @@ final class BandLink {
 
     void disconnect() {
         pendingFrame = null;
+        appendLog("Disconnect requested");
         try {
             spp.disconnect();
         } catch (RuntimeException ignored) {
@@ -594,6 +604,8 @@ final class BandLink {
     }
 
     void installBundledRpk() {
+        appendLog("[Install] Loading bundled RPK (" + RPK_ASSET + ")");
+        notifyListeners();
         ioExec.execute(() -> {
             byte[] bytes;
             try (InputStream in = context.getAssets().open(RPK_ASSET)) {
@@ -601,7 +613,7 @@ final class BandLink {
             } catch (IOException | RuntimeException e) {
                 installProgress = 0;
                 installStatus = "Bundled RPK missing";
-                appendLog("Bundled RPK missing: " + RPK_ASSET);
+                appendLog("[Install] Bundled RPK missing: " + RPK_ASSET);
                 notifyListeners();
                 return;
             }
@@ -613,13 +625,13 @@ final class BandLink {
         if (bytes == null || bytes.length == 0) {
             installProgress = 0;
             installStatus = "Empty RPK";
-            appendLog("RPK install skipped: empty file");
+            appendLog("[Install] Skipped: empty RPK");
             notifyListeners();
             return;
         }
         installProgress = 0;
         installStatus = "Starting install...";
-        appendLog("Sideloading RPK (" + bytes.length + " B)");
+        appendLog("[Install] Sideloading RPK (" + bytes.length + " B)");
         notifyListeners();
         final byte[] copy = bytes.clone();
         ioExec.execute(() -> {
@@ -627,20 +639,20 @@ final class BandLink {
                 spp.sideloadRpk(copy);
             } catch (RuntimeException e) {
                 installStatus = "Install failed: " + e.getMessage();
-                appendLog(installStatus);
+                appendLog("[Install] " + installStatus);
                 notifyListeners();
             }
         });
     }
 
     void launchOnBand() {
-        appendLog("Launching Band app...");
+        appendLog("[Apps] Launching Band app...");
         notifyListeners();
         ioExec.execute(() -> {
             try {
                 spp.launchApp();
             } catch (RuntimeException e) {
-                appendLog("Launch failed: " + e.getMessage());
+                appendLog("[Apps] Launch failed: " + e.getMessage());
                 notifyListeners();
             }
         });
@@ -649,6 +661,9 @@ final class BandLink {
     // ---- Map Rendering & Streaming -----------------------------------------
 
     void forceRefreshMap() {
+        appendLog("MAP_REFRESH requested (Z" + zoom + ", "
+                + (headingUp ? "HDG-UP" : "NORTH-UP") + ")");
+        notifyListeners();
         scheduleRender();
     }
 
@@ -726,6 +741,27 @@ final class BandLink {
         }
     }
 
+    void clearLogs() {
+        synchronized (logRing) {
+            logRing.clear();
+        }
+        notifyListeners();
+    }
+
+    String logsText() {
+        synchronized (logRing) {
+            if (logRing.isEmpty()) return "";
+            StringBuilder sb = new StringBuilder(logRing.size() * 64);
+            boolean first = true;
+            for (String line : logRing) {
+                if (!first) sb.append('\n');
+                sb.append(line);
+                first = false;
+            }
+            return sb.toString();
+        }
+    }
+
     // ---- Internal Engine ---------------------------------------------------
 
     private void onBandConnected() {
@@ -736,6 +772,7 @@ final class BandLink {
             } catch (RuntimeException e) {
                 appendLog("HELLO send error: " + e.getMessage());
             }
+            notifyListeners();
         });
         ensurePosLoopRunning();
         forceRefreshMap();
@@ -781,11 +818,17 @@ final class BandLink {
         ioExec.execute(() -> {
             if (!isConnected()) return;
             try {
+                int seq = nextSeq();
                 String posJson = BandProtocol.makePos(
-                        nextSeq(), lat, lon, hdg,
+                        seq, lat, lon, hdg,
                         displaySpeed, speedUnit, acc, road, bikeTelemetry);
                 spp.sendJson(posJson);
-            } catch (RuntimeException ignored) {
+                appendLog(String.format(Locale.US, "TX POS #%d %.5f,%.5f %.1f%s hdg=%.0f",
+                        seq, lat, lon, displaySpeed, speedUnit, hdg));
+                notifyListeners();
+            } catch (RuntimeException e) {
+                appendLog("TX POS error: " + e.getMessage());
+                notifyListeners();
             }
         });
     }
@@ -887,6 +930,9 @@ final class BandLink {
     private void sendFullFrame(PendingFrame frame) {
         if (!isConnected()) return;
         try {
+            appendLog("TX MAP_BEGIN #" + frame.fid + " (" + frame.totalBytes + "B, "
+                    + frame.chunks.size() + " chunks)");
+            notifyListeners();
             spp.sendJson(BandProtocol.makeMapBegin(
                     nextSeq(), frame.fid, frame.totalBytes, frame.chunks.size(), frame.anchor));
             for (int i = 0; i < frame.chunks.size(); i++) {
@@ -898,7 +944,7 @@ final class BandLink {
             if (!isConnected()) return;
             sleepQuietly(CHUNK_PACING_MS);
             spp.sendJson(BandProtocol.makeMapEnd(nextSeq(), frame.fid, frame.crc32));
-            appendLog("TX MAP #" + frame.fid + " (" + frame.totalBytes + "B, "
+            appendLog("TX MAP_END #" + frame.fid + " (" + frame.totalBytes + "B, "
                     + frame.chunks.size() + " chunks)");
             notifyListeners();
         } catch (RuntimeException e) {
@@ -944,6 +990,8 @@ final class BandLink {
                 ioExec.execute(() -> {
                     if (isConnected()) {
                         spp.sendJson(BandProtocol.makePong(nextSeq(), nonce));
+                        appendLog("RX PING -> TX PONG");
+                        notifyListeners();
                     }
                 });
                 break;
@@ -992,21 +1040,26 @@ final class BandLink {
                 if (idx >= 0 && idx < cur.chunks.size()) missing.add(idx);
             }
             if (!missing.isEmpty()) {
-                appendLog("Retransmitting " + missing.size() + " missing chunks for #" + fid);
+                appendLog("TX MAP_CHUNK retransmit x" + missing.size() + " for #" + fid);
                 notifyListeners();
                 final PendingFrame frame = cur;
                 ioExec.execute(() -> {
                     if (!isConnected()) return;
-                    for (int idx : missing) {
+                    try {
+                        for (int idx : missing) {
+                            if (!isConnected()) return;
+                            sleepQuietly(CHUNK_PACING_MS);
+                            spp.sendJson(BandProtocol.makeMapChunk(
+                                    nextSeq(), frame.fid, idx, frame.chunks.size(),
+                                    frame.chunks.get(idx)));
+                        }
                         if (!isConnected()) return;
                         sleepQuietly(CHUNK_PACING_MS);
-                        spp.sendJson(BandProtocol.makeMapChunk(
-                                nextSeq(), frame.fid, idx, frame.chunks.size(),
-                                frame.chunks.get(idx)));
+                        spp.sendJson(BandProtocol.makeMapEnd(nextSeq(), frame.fid, frame.crc32));
+                    } catch (RuntimeException e) {
+                        appendLog("TX MAP_CHUNK retransmit error: " + e.getMessage());
+                        notifyListeners();
                     }
-                    if (!isConnected()) return;
-                    sleepQuietly(CHUNK_PACING_MS);
-                    spp.sendJson(BandProtocol.makeMapEnd(nextSeq(), frame.fid, frame.crc32));
                 });
                 return;
             }
@@ -1021,6 +1074,7 @@ final class BandLink {
     private void handleCommand(String cmd) {
         if (cmd.isEmpty()) return;
         appendLog("RX CMD: " + cmd);
+        notifyListeners();
         main.post(() -> {
             switch (cmd) {
                 case "zoom_in":

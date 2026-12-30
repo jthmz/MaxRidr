@@ -22,9 +22,9 @@
         <div class="waiting-accent-bar"></div>
         <div class="waiting-header">
           <div class="status-dot" style="background-color: {{connDotColor}};"></div>
-          <text class="waiting-brand">MAXAPACITY</text>
+          <text class="waiting-brand">RIDEBAND</text>
         </div>
-        <text class="waiting-sub">FREE-RIDE NAV</text>
+        <text class="waiting-sub">BY MAXAPACITY</text>
         <text class="waiting-status">{{connStatusText}}</text>
         <text class="waiting-tip">{{waitingTip}}</text>
       </div>
@@ -34,7 +34,7 @@
     <div class="top-hud" onclick="onTapRefresh">
       <div class="hud-brand-row">
         <div class="conn-dot" style="background-color: {{connDotColor}};"></div>
-        <text class="hud-brand">MAXAPACITY</text>
+        <text class="hud-brand">RIDEBAND</text>
       </div>
 
       <div class="speed-row">
@@ -117,9 +117,9 @@ export default {
     mapSrc: PLACEHOLDER_MAP,
     hasMap: false,
     connected: false,
-    connDotColor: '#FFEA19',
+    connDotColor: '#00E5FF',
     connStatusText: 'CONNECTING...',
-    waitingTip: 'Open MAXAPACITY on phone',
+    waitingTip: 'Open RideBand on phone',
 
     // Navigation & telemetry HUD state
     speedDisplay: '0',
@@ -625,7 +625,7 @@ export default {
   width: 152px;
   height: 2px;
   margin-bottom: 10px;
-  background: linear-gradient(90deg, #ffea19 0%, #1fe0fa 100%);
+  background: linear-gradient(90deg, #00e5ff 0%, #22c55e 100%);
 }
 
 .waiting-header {
@@ -645,14 +645,14 @@ export default {
 .waiting-brand {
   font-size: 16px;
   font-weight: bold;
-  color: #ffea19;
+  color: #00e5ff;
   letter-spacing: 2px;
 }
 
 .waiting-sub {
   font-size: 10px;
   font-weight: bold;
-  color: #1fe0fa;
+  color: #22c55e;
   letter-spacing: 1px;
   margin-bottom: 8px;
 }
@@ -678,10 +678,10 @@ export default {
   top: 46px;
   width: 172px;
   padding: 7px 10px 8px 10px;
-  border-radius: 10px;
-  background-color: rgba(19, 19, 22, 0.88);
+  border-radius: 12px;
+  background-color: rgba(7, 10, 15, 0.88);
   border-width: 1px;
-  border-color: #303036;
+  border-color: #1f2b3e;
   flex-direction: column;
   align-items: center;
 }
@@ -704,7 +704,7 @@ export default {
 .hud-brand {
   font-size: 9px;
   font-weight: bold;
-  color: #ffea19;
+  color: #00e5ff;
   letter-spacing: 2px;
 }
 
@@ -717,14 +717,14 @@ export default {
 .speed-value {
   font-size: 36px;
   font-weight: bold;
-  color: #ffea19;
+  color: #f8fafc;
   line-height: 38px;
 }
 
 .speed-unit {
   font-size: 10px;
   font-weight: bold;
-  color: #e0e8ec;
+  color: #00e5ff;
   margin-left: 4px;
   margin-bottom: 5px;
   letter-spacing: 1px;
@@ -804,10 +804,10 @@ export default {
   width: 180px;
   height: 56px;
   padding: 6px;
-  border-radius: 12px;
-  background-color: rgba(19, 19, 22, 0.9);
+  border-radius: 14px;
+  background-color: rgba(7, 10, 15, 0.9);
   border-width: 1px;
-  border-color: #303036;
+  border-color: #1f2b3e;
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
@@ -816,22 +816,22 @@ export default {
 .ctrl-btn {
   width: 39px;
   height: 44px;
-  border-radius: 6px;
-  background-color: #1b1b1e;
+  border-radius: 8px;
+  background-color: #101724;
   border-width: 1px;
-  border-color: #303036;
+  border-color: #1f2b3e;
   align-items: center;
   justify-content: center;
 }
 
 .ctrl-btn-hdg-active {
-  background-color: #ffea19;
-  border-color: #ffea19;
+  background-color: #00e5ff;
+  border-color: #00e5ff;
 }
 
 .ctrl-btn-aod-active {
-  background-color: #1fe0fa;
-  border-color: #1fe0fa;
+  background-color: #22c55e;
+  border-color: #22c55e;
 }
 
 .ctrl-symbol {

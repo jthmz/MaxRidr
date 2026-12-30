@@ -1,21 +1,29 @@
 package com.maxapacity.ride;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Insets;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.style.ForegroundColorSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.List;
@@ -28,7 +36,13 @@ import java.util.Locale;
  */
 final class BandPanel extends Panel {
 
-    private static final int TRON_CYAN = 0xFF1FE0FA;
+    private static final int RIDE_CYAN = 0xFF00E5FF;
+    private static final int RIDE_CYAN_DIM = 0x2600E5FF;
+    private static final int RIDE_EMERALD = 0xFF22C55E;
+    private static final int RIDE_EMERALD_DIM = 0x2422C55E;
+    private static final int TERMINAL_BG = 0xFF070A0F;
+    private static final int TERMINAL_BORDER = 0xFF1F2B3E;
+    private static final int TERMINAL_TEXT = 0xFFD4D4DC;
 
     private final Host host;
     private final LinearLayout content;
@@ -62,9 +76,23 @@ final class BandPanel extends Panel {
     private TextView logCountView;
     private TextView logBodyView;
 
+    // Full-screen live verbose terminal overlay
+    private LinearLayout terminalOverlay;
+    private Ui.Pill termStatusPill;
+    private TextView termSubStatus;
+    private TextView termLineCount;
+    private LinearLayout termConnectBtn;
+    private Boolean termConnectShownActive;
+    private ScrollView termScroll;
+    private TextView termLogView;
+    private String lastTerminalLogSig;
+
     BandPanel(Context context, Host host) {
-        super(context, "Band 11");
+        super(context, "RideBand");
         this.host = host;
+        View termBtn = Ui.iconButton(context, Icons.MONITOR, "Live Terminal");
+        termBtn.setOnClickListener(v -> openTerminal());
+        setHeaderAction(termBtn);
         content = addScrollContent();
         buildLayout(context);
     }
@@ -78,6 +106,7 @@ final class BandPanel extends Panel {
 
     @Override
     protected void onClose() {
+        closeTerminal();
         BandLink.get(getContext()).removeListener(stateChanged);
         Bike.get(getContext()).removeListener(stateChanged);
     }
@@ -225,6 +254,27 @@ final class BandPanel extends Panel {
         connCard.addView(connectSlot, Ui.top(c, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48)), 14));
 
+        LinearLayout liveTermBtn = Ui.row(c);
+        liveTermBtn.setGravity(Gravity.CENTER);
+        liveTermBtn.setPadding(dp(16), 0, dp(16), 0);
+        liveTermBtn.setMinimumHeight(dp(44));
+        liveTermBtn.setBackground(Ui.pressable(c, RIDE_CYAN_DIM, RIDE_CYAN, 10));
+        View liveTermIcon = Ui.icon(c, Icons.MONITOR, 18, RIDE_CYAN);
+        ((LinearLayout.LayoutParams) liveTermIcon.getLayoutParams()).rightMargin = dp(8);
+        liveTermBtn.addView(liveTermIcon);
+        TextView liveTermLabel = Ui.label(c, "LIVE TERMINAL");
+        liveTermLabel.setTextColor(RIDE_CYAN);
+        liveTermLabel.setTypeface(Ui.monoBold);
+        liveTermLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, Ui.T_SMALL);
+        liveTermLabel.setLetterSpacing(0.08f);
+        liveTermBtn.addView(liveTermLabel);
+        liveTermBtn.setClickable(true);
+        liveTermBtn.setFocusable(true);
+        liveTermBtn.setOnClickListener(v -> openTerminal());
+        Ui.press(liveTermBtn);
+        connCard.addView(liveTermBtn, Ui.top(c, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)), 10));
+
         addCardRule(connCard);
         addActionRow(connCard, Icons.BLUETOOTH_SEARCHING, "Auto-detect Band 11",
                 "Find paired Xiaomi Band in Bluetooth settings", v -> host.withBluetooth(() -> {
@@ -256,13 +306,13 @@ final class BandPanel extends Panel {
                 "Type or paste MAC address and 32-hex encryptKey", v -> editCredentialsSheet());
 
         addCardRule(connCard);
-        installRowDetail = addActionRow(connCard, Icons.DOWNLOAD, "Install Band app (.rpk)",
-                "Sideload MAXAPACITY map directly to Band 11", v -> {
+        installRowDetail = addActionRow(connCard, Icons.DOWNLOAD, "Install RideBand app (.rpk)",
+                "Sideload RideBand map directly to Band 11", v -> {
                     BandLink link = BandLink.get(getContext());
                     if (link.hasBundledRpk()) {
                         host.withBluetooth(() -> {
                             link.installBundledRpk();
-                            host.say("Installing bundled Band 11 app");
+                            host.say("Installing bundled RideBand app");
                         });
                     } else {
                         host.pickBandRpk();
@@ -275,29 +325,44 @@ final class BandPanel extends Panel {
 
         addCardRule(connCard);
         addActionRow(connCard, Icons.ROCKET, "Launch on Band",
-                "Open MAXAPACITY map right on Band 11", v -> host.withBluetooth(() -> {
+                "Open RideBand map right on Band 11", v -> host.withBluetooth(() -> {
                     BandLink.get(getContext()).launchOnBand();
-                    host.say("Launching MAXAPACITY on Band 11");
+                    host.say("Launching RideBand on Band 11");
                 }));
 
         content.addView(connCard, Ui.matchWrap());
 
-        // 4. Diagnostics Log Card
+        // 4. Diagnostics Log Card (tap anywhere to open full-screen Live Terminal)
         section(content, "DIAGNOSTICS");
         LinearLayout logCard = Ui.card(c);
+        logCard.setBackground(Ui.pressable(c, Ui.SURFACE, Ui.HAIRLINE, 16));
+        logCard.setClickable(true);
+        logCard.setFocusable(true);
+        logCard.setOnClickListener(v -> openTerminal());
+        Ui.press(logCard);
+
         LinearLayout logHead = Ui.row(c);
         logHead.addView(Ui.label(c, "LIVE SPP & FRAME LOG"), Ui.weighted());
         logCountView = Ui.label(c, "0 EVENTS");
         logHead.addView(logCountView, Ui.wrap());
+        View openChevron = Ui.icon(c, Icons.CHEVRON_RIGHT, 16, RIDE_CYAN);
+        ((LinearLayout.LayoutParams) openChevron.getLayoutParams()).leftMargin = dp(6);
+        logHead.addView(openChevron);
         logCard.addView(logHead, Ui.matchWrap());
 
-        logBodyView = Ui.small(c, "Waiting for Band 11 events\u2026", Ui.TEXT_2);
+        logBodyView = Ui.small(c, "Waiting for RideBand events\u2026", Ui.TEXT_2);
         logBodyView.setTypeface(Ui.mono);
         logBodyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, Ui.T_LABEL);
         logBodyView.setLineSpacing(0f, 1.25f);
-        logBodyView.setBackground(Ui.panel(c, Ui.BG, Ui.HAIRLINE, 10));
+        logBodyView.setBackground(Ui.panel(c, TERMINAL_BG, TERMINAL_BORDER, 10));
         logBodyView.setPadding(dp(12), dp(10), dp(12), dp(10));
         logCard.addView(logBodyView, Ui.top(c, Ui.matchWrap(), 10));
+
+        TextView tapHint = Ui.label(c, "TAP TO OPEN FULL-SCREEN LIVE TERMINAL");
+        tapHint.setTextColor(RIDE_CYAN);
+        tapHint.setGravity(Gravity.END);
+        logCard.addView(tapHint, Ui.top(c, Ui.matchWrap(), 8));
+
         content.addView(logCard, Ui.matchWrap());
     }
 
@@ -324,8 +389,8 @@ final class BandPanel extends Panel {
         TextView t = (TextView) chip.getChildAt(0);
         t.setText(text);
         if (active) {
-            chip.setBackground(Ui.pressable(c, Ui.ACCENT_DIM, Ui.ACCENT, 10));
-            t.setTextColor(Ui.ACCENT);
+            chip.setBackground(Ui.pressable(c, RIDE_CYAN_DIM, RIDE_CYAN, 10));
+            t.setTextColor(RIDE_CYAN);
         } else {
             chip.setBackground(Ui.pressable(c, Ui.SURFACE_HI, Ui.HAIRLINE_HI, 10));
             t.setTextColor(Ui.TEXT_2);
@@ -396,7 +461,7 @@ final class BandPanel extends Panel {
         // Hero cockpit telemetry
         boolean mapActive = link.mapActive();
         modeCaption.setText(mapActive ? "LIVE ALWAYS-ON MAP" : "ALWAYS-ON FREE RIDE");
-        modeCaption.setTextColor(mapActive ? Ui.ACCENT : Ui.TEXT_3);
+        modeCaption.setTextColor(mapActive ? RIDE_CYAN : Ui.TEXT_3);
 
         int fid = link.lastFrameId();
         if (fid > 0) {
@@ -418,7 +483,7 @@ final class BandPanel extends Panel {
                     soc, sign, Math.abs(kw)));
             bmsSummary.setTextColor(soc <= 15 ? Ui.DANGER
                     : soc <= 30 ? Ui.WARN
-                    : kw < -0.05f ? Ui.OK : TRON_CYAN);
+                    : kw < -0.05f ? RIDE_EMERALD : RIDE_CYAN);
         } else {
             bmsSummary.setText("GPS only");
             bmsSummary.setTextColor(Ui.TEXT_3);
@@ -482,7 +547,7 @@ final class BandPanel extends Panel {
             if (pct != lastShownInstallPct) {
                 lastShownInstallPct = pct;
                 installBarSlot.removeAllViews();
-                installBarSlot.addView(Ui.bar(c, pct, pct >= 100 ? Ui.OK : Ui.ACCENT),
+                installBarSlot.addView(Ui.bar(c, pct, pct >= 100 ? RIDE_EMERALD : RIDE_CYAN),
                         new FrameLayout.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             }
@@ -533,6 +598,349 @@ final class BandPanel extends Panel {
             logBodyView.setText(sb.toString());
             logBodyView.setTextColor(Ui.TEXT_2);
         }
+
+        if (terminalOverlay != null) {
+            refreshTerminal(link, st, allLogs);
+        }
+    }
+
+    // ---- Full-Screen Live Verbose Terminal Overlay -------------------------
+
+    private void openTerminal() {
+        ViewGroup frame = host.frame();
+        if (frame == null) return;
+        if (terminalOverlay != null) {
+            terminalOverlay.bringToFront();
+            BandLink link = BandLink.get(getContext());
+            refreshTerminal(link, link.state(), link.logs());
+            return;
+        }
+
+        Context c = getContext();
+        LinearLayout root = Ui.column(c);
+        root.setBackgroundColor(TERMINAL_BG);
+        root.setClickable(true);
+        root.setFocusable(true);
+        applyTerminalPadding(root,
+                Math.max(0, getPaddingLeft() - dp(16)),
+                getPaddingTop(),
+                Math.max(0, getPaddingRight() - dp(16)),
+                getPaddingBottom());
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            Insets bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            applyTerminalPadding(v, bars.left, bars.top, bars.right, bars.bottom);
+            return insets;
+        });
+
+        // Top Bar: RideBand Electric Cyan title + live status pill
+        LinearLayout topRow = Ui.row(c);
+        TextView termTitle = Ui.label(c, "RIDEBAND // LIVE TERMINAL");
+        termTitle.setTextColor(RIDE_CYAN);
+        termTitle.setTypeface(Ui.monoBold);
+        termTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, Ui.T_SMALL);
+        termTitle.setLetterSpacing(0.08f);
+        topRow.addView(termTitle, Ui.weighted());
+
+        termStatusPill = new Ui.Pill(c);
+        topRow.addView(termStatusPill, Ui.left(c, Ui.wrap(), 8));
+        root.addView(topRow, Ui.matchWrap());
+
+        // Sub-bar: live status detail + line count badge
+        LinearLayout metaRow = Ui.row(c);
+        termSubStatus = Ui.label(c, "Not linked");
+        termSubStatus.setTextColor(Ui.TEXT_3);
+        metaRow.addView(termSubStatus, Ui.weighted());
+
+        termLineCount = Ui.label(c, "0 lines");
+        termLineCount.setTextColor(Ui.TEXT_2);
+        termLineCount.setTypeface(Ui.monoBold);
+        termLineCount.setBackground(Ui.panel(c, Ui.SURFACE_HI, Ui.HAIRLINE, 8));
+        termLineCount.setPadding(dp(8), dp(3), dp(8), dp(3));
+        metaRow.addView(termLineCount, Ui.left(c, Ui.wrap(), 8));
+        root.addView(metaRow, Ui.top(c, Ui.matchWrap(), 6));
+
+        // Quick Action Row 1: CONNECT/DISCONNECT | INSTALL .RPK
+        LinearLayout actionRow1 = Ui.row(c);
+        termConnectBtn = termActionBtn(c, "CONNECT", RIDE_CYAN, RIDE_CYAN_DIM, RIDE_CYAN, v -> {
+            BandLink bl = BandLink.get(getContext());
+            int cur = bl.state();
+            if (cur == XiaomiBandSpp.STATE_CONNECTED
+                    || cur == XiaomiBandSpp.STATE_CONNECTING
+                    || cur == XiaomiBandSpp.STATE_AUTH) {
+                bl.disconnect();
+            } else {
+                host.withBluetooth(bl::connect);
+            }
+        });
+        actionRow1.addView(termConnectBtn, new LinearLayout.LayoutParams(0, dp(38), 1f));
+
+        LinearLayout termInstallBtn = termActionBtn(c, "INSTALL .RPK", RIDE_EMERALD,
+                RIDE_EMERALD_DIM, RIDE_EMERALD, v -> {
+                    BandLink bl = BandLink.get(getContext());
+                    if (bl.hasBundledRpk()) {
+                        host.withBluetooth(() -> {
+                            bl.installBundledRpk();
+                            host.say("Installing bundled RideBand app");
+                        });
+                    } else {
+                        host.pickBandRpk();
+                    }
+                });
+        LinearLayout.LayoutParams installLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        installLp.leftMargin = dp(6);
+        actionRow1.addView(termInstallBtn, installLp);
+        root.addView(actionRow1, Ui.top(c, Ui.matchWrap(), 10));
+
+        // Quick Action Row 2: COPY | CLEAR | CLOSE
+        LinearLayout actionRow2 = Ui.row(c);
+        LinearLayout termCopyBtn = termActionBtn(c, "COPY", Ui.TEXT,
+                Ui.SURFACE_HI, Ui.HAIRLINE_HI, v -> {
+                    Context ctx = getContext();
+                    ClipboardManager cm = (ClipboardManager)
+                            ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText(
+                                "Band 11 Terminal", BandLink.get(ctx).logsText()));
+                    }
+                    host.say("Copied Band terminal log");
+                });
+        actionRow2.addView(termCopyBtn, new LinearLayout.LayoutParams(0, dp(36), 1f));
+
+        LinearLayout termClearBtn = termActionBtn(c, "CLEAR", Ui.TEXT_2,
+                Ui.SURFACE_HI, Ui.HAIRLINE_HI, v -> BandLink.get(getContext()).clearLogs());
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        clearLp.leftMargin = dp(6);
+        actionRow2.addView(termClearBtn, clearLp);
+
+        LinearLayout termCloseBtn = termActionBtn(c, "CLOSE", Ui.TEXT,
+                Ui.SURFACE, Ui.HAIRLINE_HI, v -> closeTerminal());
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        closeLp.leftMargin = dp(6);
+        actionRow2.addView(termCloseBtn, closeLp);
+        root.addView(actionRow2, Ui.top(c, Ui.matchWrap(), 6));
+
+        // Scrolling Terminal Output (#06070A surface + #27272E hairline border)
+        termScroll = new ScrollView(c);
+        termScroll.setBackground(Ui.panel(c, TERMINAL_BG, Ui.HAIRLINE, 10));
+        termScroll.setFillViewport(true);
+        termScroll.setVerticalScrollBarEnabled(true);
+        termScroll.setClipToPadding(false);
+        termScroll.setPadding(dp(10), dp(10), dp(10), dp(10));
+
+        termLogView = new TextView(c);
+        termLogView.setTypeface(Ui.mono);
+        termLogView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        termLogView.setTextColor(TERMINAL_TEXT);
+        termLogView.setLineSpacing(0f, 1.28f);
+        termLogView.setTextIsSelectable(true);
+        termScroll.addView(termLogView, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(termScroll, Ui.top(c, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f), 10));
+
+        terminalOverlay = root;
+        termConnectShownActive = null;
+        lastTerminalLogSig = null;
+
+        frame.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.requestApplyInsets();
+
+        BandLink link = BandLink.get(c);
+        refreshTerminal(link, link.state(), link.logs());
+    }
+
+    private void closeTerminal() {
+        if (terminalOverlay == null) return;
+        ViewGroup parent = (ViewGroup) terminalOverlay.getParent();
+        if (parent != null) parent.removeView(terminalOverlay);
+        terminalOverlay = null;
+        termStatusPill = null;
+        termSubStatus = null;
+        termLineCount = null;
+        termConnectBtn = null;
+        termConnectShownActive = null;
+        termScroll = null;
+        termLogView = null;
+        lastTerminalLogSig = null;
+    }
+
+    private void applyTerminalPadding(View v, int leftInset, int topInset,
+            int rightInset, int bottomInset) {
+        v.setPadding(leftInset + dp(12), topInset + dp(10),
+                rightInset + dp(12), bottomInset + dp(12));
+    }
+
+    private LinearLayout termActionBtn(Context c, String label, int textColor,
+            int fillColor, int strokeColor, View.OnClickListener click) {
+        LinearLayout b = Ui.row(c);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(6), 0, dp(6), 0);
+        TextView t = Ui.label(c, label);
+        t.setTypeface(Ui.monoBold);
+        t.setLetterSpacing(0.06f);
+        t.setGravity(Gravity.CENTER);
+        b.addView(t);
+        b.setClickable(true);
+        b.setFocusable(true);
+        b.setOnClickListener(click);
+        Ui.press(b);
+        styleTermActionBtn(b, label, textColor, fillColor, strokeColor);
+        return b;
+    }
+
+    private void styleTermActionBtn(LinearLayout b, String label, int textColor,
+            int fillColor, int strokeColor) {
+        Context c = getContext();
+        TextView t = (TextView) b.getChildAt(0);
+        t.setText(label);
+        t.setTextColor(textColor);
+        b.setBackground(Ui.pressable(c, fillColor, strokeColor, 8));
+    }
+
+    private void refreshTerminal(BandLink link, int st, List<String> logs) {
+        if (terminalOverlay == null) return;
+        switch (st) {
+            case XiaomiBandSpp.STATE_CONNECTED:
+                termStatusPill.set("CONNECTED", Ui.OK);
+                break;
+            case XiaomiBandSpp.STATE_CONNECTING:
+                termStatusPill.set("CONNECTING", Ui.WARN);
+                break;
+            case XiaomiBandSpp.STATE_AUTH:
+                termStatusPill.set("AUTH", Ui.WARN);
+                break;
+            case XiaomiBandSpp.STATE_ERROR:
+                termStatusPill.set("ERROR", Ui.DANGER);
+                break;
+            default:
+                termStatusPill.set("NOT LINKED", Ui.TEXT_3);
+                break;
+        }
+
+        termSubStatus.setText(nonEmpty(link.statusText(), "Not linked"));
+        termSubStatus.setTextColor(st == XiaomiBandSpp.STATE_CONNECTED ? Ui.OK
+                : st == XiaomiBandSpp.STATE_ERROR ? Ui.DANGER
+                : (st == XiaomiBandSpp.STATE_CONNECTING || st == XiaomiBandSpp.STATE_AUTH)
+                ? Ui.WARN : Ui.TEXT_3);
+
+        boolean linkBusyOrUp = st == XiaomiBandSpp.STATE_CONNECTED
+                || st == XiaomiBandSpp.STATE_CONNECTING
+                || st == XiaomiBandSpp.STATE_AUTH;
+        if (termConnectShownActive == null || termConnectShownActive != linkBusyOrUp) {
+            termConnectShownActive = linkBusyOrUp;
+            if (linkBusyOrUp) {
+                styleTermActionBtn(termConnectBtn, "DISCONNECT", Ui.DANGER,
+                        0x1AF87171, 0x80F87171);
+            } else {
+                styleTermActionBtn(termConnectBtn, "CONNECT", RIDE_CYAN,
+                        RIDE_CYAN_DIM, RIDE_CYAN);
+            }
+        }
+
+        int count = logs == null ? 0 : logs.size();
+        termLineCount.setText(count == 1 ? "1 line" : count + " lines");
+
+        String sig = count == 0 ? "0" : (count + "|" + logs.get(0) + "|" + logs.get(count - 1));
+        if (sig.equals(lastTerminalLogSig)) return;
+        lastTerminalLogSig = sig;
+
+        if (count == 0) {
+            SpannableStringBuilder empty = new SpannableStringBuilder(
+                    "Waiting for Band 11 packets\u2026\nTap CONNECT or INSTALL .RPK above to stream live output.");
+            empty.setSpan(new ForegroundColorSpan(Ui.TEXT_3), 0, empty.length(),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            termLogView.setText(empty);
+            return;
+        }
+
+        SpannableStringBuilder ssb = new SpannableStringBuilder();
+        for (int i = 0; i < count; i++) {
+            String line = logs.get(i);
+            if (line == null) continue;
+            if (ssb.length() > 0) ssb.append('\n');
+            int start = ssb.length();
+            ssb.append(line);
+            int end = ssb.length();
+            int color = terminalLineColor(line);
+            int bodyStart = start;
+            if (hasTimestampPrefix(line)) {
+                ssb.setSpan(new ForegroundColorSpan(Ui.TEXT_3), start, start + 12,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                bodyStart = start + 12;
+            }
+            ssb.setSpan(new ForegroundColorSpan(color), bodyStart, end,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        termLogView.setText(ssb);
+        final ScrollView sv = termScroll;
+        final TextView tv = termLogView;
+        if (sv != null && tv != null) {
+            sv.post(() -> {
+                int target = Math.max(0, tv.getBottom() + sv.getPaddingBottom() - sv.getHeight());
+                sv.scrollTo(0, target);
+            });
+        }
+    }
+
+    private static boolean hasTimestampPrefix(String line) {
+        if (line.length() < 13) return false;
+        return line.charAt(2) == ':' && line.charAt(5) == ':'
+                && line.charAt(8) == '.' && line.charAt(12) == ' ';
+    }
+
+    private static int terminalLineColor(String line) {
+        String lower = line.toLowerCase(Locale.US);
+        // 1. Errors -> Danger Red (#F87171)
+        if (lower.contains("error")
+                || lower.contains("fail")
+                || lower.contains("reject")
+                || lower.contains("busy")
+                || lower.contains("closed")
+                || lower.contains("mismatch")
+                || lower.contains("timeout")
+                || lower.contains("timed out")
+                || containsCodeMinus4(lower)) {
+            return Ui.DANGER;
+        }
+        // 2. Success -> Emerald (#4ADE80)
+        if ((!lower.contains("disconnected") && lower.contains("connected"))
+                || lower.contains("confirmed")
+                || lower.contains("succeeded")
+                || lower.contains("verified")
+                || lower.contains("installed")
+                || lower.contains("ack ok")
+                || (lower.contains("map_ack") && lower.contains(" ok"))) {
+            return Ui.OK;
+        }
+        // 3. Transport / Handshake -> Tron Cyan (#1FE0FA)
+        if (line.contains("[RFCOMM]")
+                || line.contains("[Probe]")
+                || line.contains("[L1Start]")
+                || line.contains("[Auth")) {
+            return RIDE_CYAN;
+        }
+        // 4. Install / Apps / TX / MAP_ -> RideBand Emerald (#22C55E)
+        if (line.contains("[Install]")
+                || line.contains("[Apps")
+                || line.contains("TX ")
+                || line.contains("MAP_")) {
+            return RIDE_EMERALD;
+        }
+        return TERMINAL_TEXT;
+    }
+
+    private static boolean containsCodeMinus4(String lower) {
+        int idx = lower.indexOf("-4");
+        while (idx >= 0) {
+            boolean beforeOk = idx == 0 || !Character.isDigit(lower.charAt(idx - 1));
+            boolean afterOk = (idx + 2 >= lower.length())
+                    || !Character.isDigit(lower.charAt(idx + 2));
+            if (beforeOk && afterOk) return true;
+            idx = lower.indexOf("-4", idx + 2);
+        }
+        return false;
     }
 
     // ---- Credentials Sheet -------------------------------------------------
@@ -757,7 +1165,7 @@ final class BandPanel extends Panel {
             chevron.lineTo(-sz * 0.78f, sz * 0.85f);
             chevron.close();
 
-            fill.setColor(Ui.ACCENT);
+            fill.setColor(RIDE_CYAN);
             canvas.drawPath(chevron, fill);
             canvas.restore();
         }
@@ -765,30 +1173,30 @@ final class BandPanel extends Panel {
         private void drawTopHud(Canvas canvas, RectF r) {
             // Layered translucent top scrim (no shader allocation, safe at any height)
             float hudH = r.height() * 0.29f;
-            fill.setColor(0xCC0A0B0F);
+            fill.setColor(0xCC070A0F);
             canvas.drawRect(r.left, r.top, r.right, r.top + hudH * 0.75f, fill);
-            fill.setColor(0x770A0B0F);
+            fill.setColor(0x77070A0F);
             canvas.drawRect(r.left, r.top + hudH * 0.75f, r.right, r.top + hudH, fill);
 
             Context c = getContext();
             float cx = r.centerX();
 
-            // Speed number in Voltage Yellow
+            // Speed number in crisp white / Electric Cyan
             String spd = Units.speed(c, speedMps);
             textPaint.setTypeface(Ui.monoBold);
-            textPaint.setColor(Ui.ACCENT);
+            textPaint.setColor(0xFFF8FAFC);
             textPaint.setTextSize(Math.max(8f, r.width() * 0.27f));
             float spdY = r.top + r.height() * 0.145f;
             canvas.drawText(spd, cx, spdY, textPaint);
 
             // Speed unit label
             textPaint.setTypeface(Ui.mono);
-            textPaint.setColor(Ui.TEXT_2);
+            textPaint.setColor(RIDE_CYAN);
             textPaint.setTextSize(Math.max(5f, r.width() * 0.095f));
             float unitY = spdY + Math.max(7f, r.width() * 0.115f);
             canvas.drawText(Units.speedLabel(c), cx, unitY, textPaint);
 
-            // Live ANT BMS SOC% + kW in Tron Cyan (or FREE RIDE when no bike linked)
+            // Live ANT BMS SOC% + kW in RideBand Cyan/Emerald (or FREE RIDE when no bike linked)
             String bmsText;
             int bmsColor;
             if (bikeLive && bikeSoc >= 0) {
@@ -797,10 +1205,10 @@ final class BandPanel extends Panel {
                         bikeSoc, sign, Math.abs(bikeKw));
                 bmsColor = bikeSoc <= 15 ? Ui.DANGER
                         : bikeSoc <= 30 ? Ui.WARN
-                        : bikeKw < -0.05f ? Ui.OK : TRON_CYAN;
+                        : bikeKw < -0.05f ? RIDE_EMERALD : RIDE_CYAN;
             } else {
                 bmsText = "FREE RIDE";
-                bmsColor = Ui.TEXT_2;
+                bmsColor = RIDE_CYAN;
             }
             textPaint.setTypeface(Ui.monoBold);
             textPaint.setColor(bmsColor);
@@ -811,13 +1219,13 @@ final class BandPanel extends Panel {
 
         private void drawBottomHud(Canvas canvas, RectF r) {
             float barTop = r.bottom - r.height() * 0.12f;
-            fill.setColor(0xB80A0B0F);
+            fill.setColor(0xB8070A0F);
             canvas.drawRect(r.left, barTop, r.right, r.bottom, fill);
 
             float cx = r.centerX();
             float textY = r.bottom - r.height() * 0.048f;
             textPaint.setTypeface(Ui.mono);
-            textPaint.setColor(connected ? Ui.OK : mapActive ? Ui.ACCENT : Ui.TEXT_3);
+            textPaint.setColor(connected ? RIDE_EMERALD : mapActive ? RIDE_CYAN : Ui.TEXT_3);
             textPaint.setTextSize(Math.max(5f, r.width() * 0.095f));
             String footer = "Z" + zoom + " \u00B7 " + (headingUp ? "HDG" : "NTH");
             canvas.drawText(footer, cx, textY, textPaint);

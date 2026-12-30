@@ -308,7 +308,7 @@ final class XiaomiBandSpp {
         try {
             byte[] msgBody = encodeTpaMessage(BAND_APP_PACKAGE, appFingerprint,
                     json.getBytes(StandardCharsets.UTF_8));
-            byte[] tpa = encodeLengthDelimited(8, msgBody);
+            byte[] tpa = encodeLengthDelimited(9, msgBody);
             byte[] wp = encodeWearPacket(WP_TYPE_THIRDPARTY_APP, TPA_ID_SEND_MESSAGE,
                     WP_FIELD_THIRDPARTY_APP, tpa);
             return sendEncryptedPb(wp, gen);
@@ -325,8 +325,7 @@ final class XiaomiBandSpp {
             return false;
         }
         try {
-            byte[] info = encodeBasicInfo(BAND_APP_PACKAGE, appFingerprint);
-            byte[] tpa = encodeLengthDelimited(1, info);
+            byte[] tpa = encodeTpaLaunchApp(BAND_APP_PACKAGE, appFingerprint, BAND_APP_PACKAGE);
             byte[] wp = encodeWearPacket(WP_TYPE_THIRDPARTY_APP, TPA_ID_LAUNCH_APP,
                     WP_FIELD_THIRDPARTY_APP, tpa);
             boolean ok = sendEncryptedPb(wp, gen);
@@ -363,16 +362,13 @@ final class XiaomiBandSpp {
             ManifestMeta meta = parseRpkManifest(rpkBytes);
             if (meta != null) {
                 if (meta.pkg != null && !meta.pkg.isEmpty()) pkg = meta.pkg;
-                if (meta.versionCode > 0) versionCode = meta.versionCode;
+                if (meta.versionCode > 0) versionCode = Math.max(meta.versionCode, 114514);
             }
             log("[Install] Sideloading " + pkg + " v" + versionCode + " (" + rpkBytes.length + " bytes)");
             notifyInstallProgress(2, "Requesting install...");
 
-            // 2. Send 20/1 AppInstaller.Request -> await Response.
-            byte[] installReq = concat(
-                    encodeString(1, pkg),
-                    encodeVarintField(2, versionCode));
-            byte[] tpaReq = encodeLengthDelimited(3, installReq);
+            // 2. Send 20/1 AppInstaller.Request (ThirdpartyApp.2) -> await Response (ThirdpartyApp.3).
+            byte[] tpaReq = encodeTpaInstallRequest(pkg, versionCode, rpkBytes.length);
             byte[] wpInstall = encodeWearPacket(WP_TYPE_THIRDPARTY_APP, TPA_ID_INSTALL_APP,
                     WP_FIELD_THIRDPARTY_APP, tpaReq);
 
@@ -395,14 +391,28 @@ final class XiaomiBandSpp {
                 notifyInstallProgress(0, "No install response from Band");
                 return false;
             }
-            int installCode = extractFirstVarint(tpa1Rsp, 0);
+            log("[Install] RX 20/1 (" + tpa1Rsp.length + "B): " + bytesToHexPrefix(tpa1Rsp, 64));
+
+            int installCode = 0;
+            int tpa1ExpectedSliceLength = 0;
+            List<ProtoField> tpa1Fields = parseProtoFields(tpa1Rsp);
+            byte[] installRspBytes = findBytesField(tpa1Fields, 3);
+            if (installRspBytes != null) {
+                List<ProtoField> ir = parseProtoFields(installRspBytes);
+                installCode = (int) findVarintField(ir, 1, 0);
+                tpa1ExpectedSliceLength = (int) findVarintField(ir, 2, 0);
+            } else {
+                installCode = extractFirstVarint(tpa1Rsp, 0);
+            }
+            log("[Install] 20/1 parsed: prepareStatus=" + installCode
+                    + " expectedSliceLength=" + tpa1ExpectedSliceLength);
             if (installCode != 0) {
                 log("[Install] Band rejected 20/1 install (code " + installCode + ")");
                 notifyInstallProgress(0, "Band rejected install (code " + installCode + ")");
                 return false;
             }
 
-            // 3. Send 22/0 Mass.PrepareRequest (data_type=64, md5[16], size) -> PrepareResponse.
+            // 3. Send 22/0 Mass.PrepareRequest (data_type=64, md5[16], size) -> PrepareResponse (Mass.2).
             notifyInstallProgress(6, "Preparing MASS transfer...");
             byte[] md5 = md5(rpkBytes);
             byte[] prepReq = concat(
@@ -432,47 +442,35 @@ final class XiaomiBandSpp {
                 notifyInstallProgress(0, "No MASS prepare response");
                 return false;
             }
+            log("[Install] RX 22/0 (" + massRsp.length + "B): " + bytesToHexPrefix(massRsp, 64));
 
             int prepareStatus = 0;
-            int remainedLen = rpkBytes.length;
-            int expectedSliceLength = 4096;
+            int offset = 0;
+            int expectedSliceLength = tpa1ExpectedSliceLength > 0 ? tpa1ExpectedSliceLength : 4096;
 
             List<ProtoField> massFields = parseProtoFields(massRsp);
             byte[] prepRspBytes = findBytesField(massFields, 2);
-            if (prepRspBytes == null && !massFields.isEmpty() && massFields.get(0).wireType == 2) {
-                prepRspBytes = massFields.get(0).bytesValue;
-            }
             if (prepRspBytes != null) {
                 List<ProtoField> pr = parseProtoFields(prepRspBytes);
-                prepareStatus = (int) findVarintField(pr, 1, 0);
-                int rem = (int) findVarintField(pr, 3, -1);
-                if (rem > 0 && rem <= rpkBytes.length) {
-                    remainedLen = rem;
-                }
-                int exp = (int) findVarintField(pr, 4, 4096);
+                prepareStatus = (int) findVarintField(pr, 2, 0);
+                int rem = (int) findVarintField(pr, 4, 0);
+                offset = Math.max(0, Math.min(rem, rpkBytes.length));
+                int exp = (int) findVarintField(pr, 5, 0);
                 if (exp > 0) {
                     expectedSliceLength = exp;
                 }
             }
-            if (prepareStatus != 0 && prepareStatus != 1) {
+            log("[Install] 22/0 parsed: prepareStatus=" + prepareStatus
+                    + " offset=" + offset
+                    + " expectedSliceLength=" + expectedSliceLength);
+            if (prepareStatus != 0) {
                 log("[Install] MASS prepare error (" + prepareStatus + ")");
                 notifyInstallProgress(0, "MASS prepare error (" + prepareStatus + ")");
                 return false;
             }
 
-            // 4. Build MASS payload: [0x00][0x40][md5(16)][remLenLE32][rpk[offset..]][crc32LE32].
-            int offset = rpkBytes.length - remainedLen;
-            byte[] sliceData = Arrays.copyOfRange(rpkBytes, offset, rpkBytes.length);
-            long dataCrc = BandProtocol.crc32(sliceData);
-
-            ByteArrayOutputStream massBlob = new ByteArrayOutputStream(22 + sliceData.length + 4);
-            massBlob.write(0x00);
-            massBlob.write(MASS_DATA_TYPE_RPK);
-            massBlob.write(md5, 0, md5.length);
-            writeIntLE(massBlob, sliceData.length);
-            massBlob.write(sliceData, 0, sliceData.length);
-            writeIntLE(massBlob, (int) dataCrc);
-            byte[] blob = massBlob.toByteArray();
+            // 4. Build MASS payload: [0x00][0x40][md5(16)][sliceLenLE32][rpk[offset..]][crc32(header+data) LE32].
+            byte[] blob = buildMassBlob(rpkBytes, offset);
 
             int fragMax = Math.max(256, Math.min(4090, expectedSliceLength - 6));
             int totalParts = (blob.length + fragMax - 1) / fragMax;
@@ -519,8 +517,10 @@ final class XiaomiBandSpp {
                 notifyInstallProgress(0, "Timed out waiting for install result");
                 return false;
             }
+            log("[Install] RX 20/2 (" + tpa2Result.length + "B): " + bytesToHexPrefix(tpa2Result, 64));
 
             int resultCode = extractInstallResultCode(tpa2Result);
+            log("[Install] 20/2 parsed resultCode=" + resultCode);
             if (resultCode != 0) {
                 log("[Install] Band reported install failure (code " + resultCode + ")");
                 notifyInstallProgress(0, "Install failed (code " + resultCode + ")");
@@ -973,33 +973,31 @@ final class XiaomiBandSpp {
                     prev2 = -1;
                     prev1 = -1;
 
-                    // v1 frame after BA DC FE: flags(1) + type(2) + lenLE16(2) + payload(len) + crc(2) + EF(1)
-                    byte[] hdr = readExact(in, 5);
-                    int payloadLen = (hdr[3] & 0xFF) | ((hdr[4] & 0xFF) << 8);
-                    if (payloadLen > 1024) {
-                        log("[Probe] Invalid SPP v1 probe length: " + payloadLen);
+                    // v1 frame after BA DC FE:
+                    // hdr[0]=channel, hdr[1]=flags, hdr[2..3]=len(u16 LE = 3+payloadLen),
+                    // hdr[4]=opCode, hdr[5]=serial, hdr[6]=dataType, payload[len-3], epilogue[1]=0xEF.
+                    byte[] hdr = readExact(in, 7);
+                    int frameLen = (hdr[2] & 0xFF) | ((hdr[3] & 0xFF) << 8);
+                    if (frameLen < 3 || frameLen > 1024) {
+                        log("[Probe] Invalid SPP v1 probe length: " + frameLen);
                         continue;
                     }
+                    int payloadLen = frameLen - 3;
                     byte[] payload = payloadLen > 0 ? readExact(in, payloadLen) : new byte[0];
-                    byte[] tail = readExact(in, 3); // crc16(2) + 0xEF(1)
+                    byte[] epilogue = readExact(in, 1); // 0xEF
 
                     if (gen != sessionGen.get() || rGen != readerGen.get()) {
                         break;
                     }
 
-                    byte[] rawHeader = concat(
-                            new byte[]{(byte) 0xBA, (byte) 0xDC, (byte) 0xFE}, hdr, payload, tail);
-                    int ver = 0;
-                    for (byte pv : payload) {
-                        int u = pv & 0xFF;
-                        if (u >= 2) {
-                            ver = u;
-                            break;
-                        }
-                    }
-                    log("[Probe] RX v1 frame (" + payloadLen + "B, ver=" + ver + "): "
-                            + bytesToHexPrefix(rawHeader, 16));
-                    if (payload.length == 0 || ver >= 2) {
+                    byte[] rawFrame = concat(
+                            new byte[]{(byte) 0xBA, (byte) 0xDC, (byte) 0xFE}, hdr, payload, epilogue);
+                    int ver = parseSppV1Version(hdr, payload);
+                    boolean validEpilogue = (epilogue[0] & 0xFF) == 0xEF;
+                    log("[Probe] RX v1 frame (" + payloadLen + "B, ver=" + ver
+                            + ", ef=0x" + String.format(Locale.US, "%02X", epilogue[0] & 0xFF) + "): "
+                            + bytesToHexPrefix(rawFrame, 32));
+                    if (validEpilogue && ver >= 2) {
                         synchronized (waiterLock) {
                             if (waitingProbe) {
                                 waiterProbe = payload;
@@ -1007,7 +1005,7 @@ final class XiaomiBandSpp {
                             }
                         }
                     } else {
-                        log("[Probe] Watch reported SPP version < 2: " + (payload[0] & 0xFF));
+                        log("[Probe] Watch v1 probe rejected (ver=" + ver + ", validEpilogue=" + validEpilogue + ")");
                     }
                     continue;
                 }
@@ -1390,22 +1388,28 @@ final class XiaomiBandSpp {
         byte[] fp = appFingerprint;
         if (tpaPayload != null) {
             List<ProtoField> outer = parseProtoFields(tpaPayload);
-            for (ProtoField f : outer) {
-                if (f.wireType == 2 && f.bytesValue != null) {
-                    List<ProtoField> inner = parseProtoFields(f.bytesValue);
-                    String p = findStringField(inner, 1);
-                    byte[] innerFp = findBytesField(inner, 2);
-                    if (p != null && !p.isEmpty()) pkg = p;
-                    if (innerFp != null && innerFp.length > 0) {
-                        fp = innerFp;
-                        if (BAND_APP_PACKAGE.equals(pkg)
-                                && (appFingerprint == null || appFingerprint.length == 0)) {
-                            appFingerprint = innerFp;
-                            log("[Apps 20/0] Captured raw fingerprint from 20/6 query fpLen="
-                                    + innerFp.length);
-                        }
+            byte[] basicInfoBytes = findBytesField(outer, 5);
+            if (basicInfoBytes == null) {
+                for (ProtoField f : outer) {
+                    if (f.wireType == 2 && f.bytesValue != null) {
+                        basicInfoBytes = f.bytesValue;
+                        break;
                     }
-                    break;
+                }
+            }
+            if (basicInfoBytes != null) {
+                List<ProtoField> inner = parseProtoFields(basicInfoBytes);
+                String p = findStringField(inner, 1);
+                byte[] innerFp = findBytesField(inner, 2);
+                if (p != null && !p.isEmpty()) pkg = p;
+                if (innerFp != null && innerFp.length > 0) {
+                    fp = innerFp;
+                    if (BAND_APP_PACKAGE.equals(pkg)
+                            && (appFingerprint == null || appFingerprint.length == 0)) {
+                        appFingerprint = innerFp;
+                        log("[Apps 20/6] Captured raw fingerprint from 20/6 query fpLen="
+                                + innerFp.length);
+                    }
                 }
             }
         }
@@ -1418,18 +1422,14 @@ final class XiaomiBandSpp {
                 return;
             }
             try {
-                byte[] statusBody = concat(
-                        encodeString(1, replyPkg),
-                        encodeLengthDelimited(2, replyFp == null ? new byte[0] : replyFp),
-                        encodeVarintField(3, 1L)); // status = 1 (CONNECTED)
-                byte[] tpa = encodeLengthDelimited(7, statusBody);
+                byte[] tpa = encodeTpaPhoneAppStatus(replyPkg, replyFp, 1); // status = 1 (CONNECTED)
                 byte[] wp = encodeWearPacket(WP_TYPE_THIRDPARTY_APP, TPA_ID_SEND_STATUS,
                         WP_FIELD_THIRDPARTY_APP, tpa);
                 sendEncryptedPb(wp, gen);
-                log("[Apps 20/0] Auto-replied 20/7 CONNECTED for " + replyPkg
+                log("[Apps 20/7] Auto-replied 20/7 CONNECTED for " + replyPkg
                         + " (fpLen=" + (replyFp != null ? replyFp.length : 0) + ")");
             } catch (Exception e) {
-                log("[Apps 20/0] 20/7 auto-reply failed: " + e.getMessage());
+                log("[Apps 20/7] 20/7 auto-reply failed: " + e.getMessage());
             }
         }, "XiaomiBandSpp-20-7");
         replyThread.setDaemon(true);
@@ -1449,11 +1449,14 @@ final class XiaomiBandSpp {
         }
     }
 
-    private static String extractAppMessageJson(byte[] tpaPayload) {
+    static String extractAppMessageJson(byte[] tpaPayload) {
+        if (tpaPayload == null || tpaPayload.length == 0) {
+            return null;
+        }
         List<ProtoField> outer = parseProtoFields(tpaPayload);
-        byte[] msgBytes = findBytesField(outer, 8);
-        if (msgBytes == null) msgBytes = findBytesField(outer, 9);
-        if (msgBytes == null) msgBytes = findBytesField(outer, 7);
+        byte[] msgBytes = findBytesField(outer, 9);
+        boolean isField9 = (msgBytes != null);
+        if (msgBytes == null) msgBytes = findBytesField(outer, 8);
         if (msgBytes == null && !outer.isEmpty() && outer.get(0).wireType == 2) {
             msgBytes = outer.get(0).bytesValue;
         }
@@ -1461,12 +1464,15 @@ final class XiaomiBandSpp {
             return null;
         }
         List<ProtoField> inner = parseProtoFields(msgBytes);
-        byte[] data = findBytesField(inner, 3);
-        if (data == null) {
-            byte[] f2 = findBytesField(inner, 2);
-            if (f2 != null && f2.length > 0 && f2[0] == '{') {
-                data = f2;
-            }
+        byte[] f2 = findBytesField(inner, 2);
+        byte[] f3 = findBytesField(inner, 3);
+        byte[] data;
+        if (isField9 && f2 != null && f3 == null) {
+            data = f2;
+        } else if (f3 != null) {
+            data = f3;
+        } else {
+            data = f2;
         }
         return data != null ? new String(data, StandardCharsets.UTF_8) : null;
     }
@@ -2186,6 +2192,85 @@ final class XiaomiBandSpp {
     // Protobuf & Utility Helpers
     // =========================================================================
 
+    /**
+     * Parses the SPP protocol version byte from a 7-byte SPP v1 header
+     * ({@code channel, flags, lenLE16, opCode, serial, dataType}) and its payload.
+     * Returns {@code -1} if the header or payload length is invalid.
+     */
+    static int parseSppV1Version(byte[] hdr7, byte[] payload) {
+        if (hdr7 == null || hdr7.length < 7 || payload == null) {
+            return -1;
+        }
+        int frameLen = (hdr7[2] & 0xFF) | ((hdr7[3] & 0xFF) << 8);
+        if (frameLen < 3 || frameLen > 1024) {
+            return -1;
+        }
+        int expectedPayloadLen = frameLen - 3;
+        if (payload.length != expectedPayloadLen || payload.length == 0) {
+            return -1;
+        }
+        return payload[0] & 0xFF;
+    }
+
+    /**
+     * Parses the SPP protocol version byte from a complete SPP v1 frame
+     * ({@code BA DC FE | hdr[7] | payload[len-3] | EF}).
+     */
+    static int parseSppV1FrameVersion(byte[] fullFrame) {
+        if (fullFrame == null || fullFrame.length < 11) {
+            return -1;
+        }
+        if ((fullFrame[0] & 0xFF) != 0xBA
+                || (fullFrame[1] & 0xFF) != 0xDC
+                || (fullFrame[2] & 0xFF) != 0xFE) {
+            return -1;
+        }
+        if ((fullFrame[fullFrame.length - 1] & 0xFF) != 0xEF) {
+            return -1;
+        }
+        byte[] hdr7 = Arrays.copyOfRange(fullFrame, 3, 10);
+        int frameLen = (hdr7[2] & 0xFF) | ((hdr7[3] & 0xFF) << 8);
+        if (frameLen < 3 || frameLen > 1024) {
+            return -1;
+        }
+        int payloadLen = frameLen - 3;
+        if (fullFrame.length != 3 + 7 + payloadLen + 1) {
+            return -1;
+        }
+        byte[] payload = Arrays.copyOfRange(fullFrame, 10, 10 + payloadLen);
+        return parseSppV1Version(hdr7, payload);
+    }
+
+    /**
+     * Builds a MASS upload blob:
+     * {@code [0x00][0x40][md5(16)][sliceData.length u32 LE][sliceData][crc32(header+data) u32 LE]}.
+     */
+    static byte[] buildMassBlob(byte[] rpkBytes, int offset) {
+        byte[] src = rpkBytes != null ? rpkBytes : new byte[0];
+        int safeOffset = Math.max(0, Math.min(offset, src.length));
+        byte[] sliceData = Arrays.copyOfRange(src, safeOffset, src.length);
+        byte[] md5Hash;
+        try {
+            md5Hash = md5(src);
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("MD5 unavailable", e);
+        }
+
+        ByteArrayOutputStream headerAndDataBuf = new ByteArrayOutputStream(22 + sliceData.length);
+        headerAndDataBuf.write(0x00);
+        headerAndDataBuf.write(MASS_DATA_TYPE_RPK);
+        headerAndDataBuf.write(md5Hash, 0, md5Hash.length);
+        writeIntLE(headerAndDataBuf, sliceData.length);
+        headerAndDataBuf.write(sliceData, 0, sliceData.length);
+        byte[] headerAndData = headerAndDataBuf.toByteArray();
+
+        long blobCrc = BandProtocol.crc32(headerAndData);
+        ByteArrayOutputStream massBlob = new ByteArrayOutputStream(headerAndData.length + 4);
+        massBlob.write(headerAndData, 0, headerAndData.length);
+        writeIntLE(massBlob, (int) blobCrc);
+        return massBlob.toByteArray();
+    }
+
     static byte[] encodeBasicInfo(String pkg, byte[] fp) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         writeString(out, 1, pkg);
@@ -2193,12 +2278,40 @@ final class XiaomiBandSpp {
         return out.toByteArray();
     }
 
+    /** Encodes ThirdpartyApp { 2: AppInstaller.Request { 1: pkg, 2: versionCode, 3: packageSize } }. */
+    static byte[] encodeTpaInstallRequest(String pkg, int versionCode, int packageSize) {
+        byte[] installReq = concat(
+                encodeString(1, pkg),
+                encodeVarintField(2, Integer.toUnsignedLong(versionCode)),
+                encodeVarintField(3, Integer.toUnsignedLong(packageSize)));
+        return encodeLengthDelimited(2, installReq);
+    }
+
+    /** Encodes ThirdpartyApp { 6: LaunchInfo { 1: BasicInfo { 1: pkg, 2: fp }, 2: uri } }. */
+    static byte[] encodeTpaLaunchApp(String pkg, byte[] fp, String uri) {
+        byte[] info = encodeBasicInfo(pkg, fp);
+        byte[] launchInfo = concat(
+                encodeLengthDelimited(1, info),
+                encodeString(2, uri != null ? uri : ""));
+        return encodeLengthDelimited(6, launchInfo);
+    }
+
+    /** Encodes ThirdpartyApp { 8: PhoneAppStatus { 1: BasicInfo { 1: pkg, 2: fp }, 2: status } }. */
+    static byte[] encodeTpaPhoneAppStatus(String pkg, byte[] fp, int status) {
+        byte[] basicInfo = encodeBasicInfo(pkg, fp);
+        byte[] phoneAppStatus = concat(
+                encodeLengthDelimited(1, basicInfo),
+                encodeVarintField(2, status));
+        return encodeLengthDelimited(8, phoneAppStatus);
+    }
+
+    /** Encodes MessageContent { 1: BasicInfo { 1: pkg, 2: fp }, 2: content }. */
     static byte[] encodeTpaMessage(String pkg, byte[] fp, byte[] content) {
+        byte[] basicInfo = encodeBasicInfo(pkg, fp);
         byte[] data = content != null ? content : new byte[0];
-        ByteArrayOutputStream out = new ByteArrayOutputStream(32 + data.length);
-        writeString(out, 1, pkg);
-        writeLengthDelimited(out, 2, fp == null ? new byte[0] : fp);
-        writeLengthDelimited(out, 3, data);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(16 + basicInfo.length + data.length);
+        writeLengthDelimited(out, 1, basicInfo);
+        writeLengthDelimited(out, 2, data);
         return out.toByteArray();
     }
 
@@ -2214,7 +2327,7 @@ final class XiaomiBandSpp {
         return out.toByteArray();
     }
 
-    private static byte[] encodeLengthDelimited(int fieldNum, byte[] value) {
+    static byte[] encodeLengthDelimited(int fieldNum, byte[] value) {
         ByteArrayOutputStream out = new ByteArrayOutputStream(10 + value.length);
         writeLengthDelimited(out, fieldNum, value);
         return out.toByteArray();
@@ -2298,15 +2411,26 @@ final class XiaomiBandSpp {
         return defVal;
     }
 
-    private static int extractInstallResultCode(byte[] tpaPayload) {
+    static int extractInstallResultCode(byte[] tpaPayload) {
+        if (tpaPayload == null || tpaPayload.length == 0) {
+            return -1;
+        }
         List<ProtoField> outer = parseProtoFields(tpaPayload);
+        byte[] resBytes = findBytesField(outer, 4);
+        if (resBytes != null) {
+            List<ProtoField> inner = parseProtoFields(resBytes);
+            long c1 = findVarintField(inner, 1, -1);
+            if (c1 >= 0) {
+                return (int) c1;
+            }
+        }
         for (ProtoField f : outer) {
             if (f.wireType == 2 && f.bytesValue != null) {
                 List<ProtoField> inner = parseProtoFields(f.bytesValue);
-                long c2 = findVarintField(inner, 2, -1);
-                if (c2 >= 0) return (int) c2;
                 long c1 = findVarintField(inner, 1, -1);
-                if (c1 >= 0) return (int) c1;
+                if (c1 >= 0) {
+                    return (int) c1;
+                }
             } else if (f.wireType == 0) {
                 return (int) f.varintValue;
             }
