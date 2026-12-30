@@ -84,6 +84,9 @@ public class ScreensTest {
     Field inst = Bike.class.getDeclaredField("instance");
     inst.setAccessible(true);
     inst.set(null, null);
+    Field bandInst = BandLink.class.getDeclaredField("instance");
+    bandInst.setAccessible(true);
+    bandInst.set(null, null);
     File[] rides = RideStore.dir(c).listFiles();
     if (rides != null) for (File f : rides) f.delete();
     // The home phone's side starts clean too: nobody paired, nothing received, nothing said.
@@ -102,6 +105,14 @@ public class ScreensTest {
     PhoneDeck.running = false;
     PhoneDeck.address = "";
     PhoneDeck.watched = false;
+    Field bandInst = BandLink.class.getDeclaredField("instance");
+    bandInst.setAccessible(true);
+    BandLink bl = (BandLink) bandInst.get(null);
+    if (bl != null) {
+      bl.setDemoMode(false);
+      bl.setMapActive(false);
+      bandInst.set(null, null);
+    }
   }
 
   static void wipe(File dir) {
@@ -208,7 +219,7 @@ public class ScreensTest {
   }
 
   void everyPanel(String state) throws Exception {
-    for (String n : new String[] {"drawer", "rides", "copilot", "bike", "tune", "deck", "fullDeck", "settings"}) {
+    for (String n : new String[] {"drawer", "rides", "band", "copilot", "bike", "tune", "deck", "fullDeck", "settings"}) {
       panel(n).open();
       run(400);
       sweep(n + " (" + state + ")");
@@ -1682,7 +1693,7 @@ public class ScreensTest {
   /** Which screen, if any, is on top. */
   String openScreen() throws Exception {
     String open = null;
-    for (String n : new String[] {"drawer", "rides", "copilot", "bike", "tune", "deck", "fullDeck", "settings"}) {
+    for (String n : new String[] {"drawer", "rides", "band", "copilot", "bike", "tune", "deck", "fullDeck", "settings"}) {
       if (panel(n).isOpen()) {
         org.junit.Assert.assertNull("only one screen open at a time", open);
         open = n;
@@ -1693,7 +1704,7 @@ public class ScreensTest {
 
   @Test public void aLaunchCanNameTheScreenToOpen() throws Exception {
     start();
-    String[][] names = {{"apps", "drawer"}, {"rides", "rides"}, {"copilot", "copilot"},
+    String[][] names = {{"apps", "drawer"}, {"rides", "rides"}, {"band", "band"}, {"copilot", "copilot"},
         {"bike", "bike"}, {"tune", "tune"}, {"deck", "deck"}, {"fulldeck", "fullDeck"}, {"settings", "settings"}};
     for (String[] n : names) {
       // The on-phone test script does this once a second or so, over adb.

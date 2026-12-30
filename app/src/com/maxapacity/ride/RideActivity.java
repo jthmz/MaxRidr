@@ -19,6 +19,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -46,6 +47,9 @@ import android.widget.TextView;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -66,6 +70,8 @@ public final class RideActivity extends Activity
     private static final int REQ_BLUETOOTH = 4;
     private static final int REQ_SMS = 5;
     static final int REQ_HEALTH = 6;
+    private static final int REQ_BAND_LOG = 7;
+    private static final int REQ_BAND_RPK = 8;
 
     /** Sustained speed that starts a ride on its own (about 11 km/h, 7 mph). */
     private static final float AUTO_START_MPS = 3f;
@@ -85,6 +91,7 @@ public final class RideActivity extends Activity
     private boolean listening;
     private boolean resumed;
     private boolean startAfterGrant;
+    private Runnable afterLocation;
     private Runnable afterBluetooth;
     private int fastFixes;
     /** Cleared by a manual End ride until the bike has come to a stop. */
@@ -122,6 +129,7 @@ public final class RideActivity extends Activity
 
     private AppDrawer drawer;
     private RidesPanel rides;
+    private BandPanel band;
     private RideDetailPanel rideDetail;
     private CopilotView copilot;
     private BikePanel bike;
@@ -263,6 +271,8 @@ public final class RideActivity extends Activity
                 return drawer;
             case "rides":
                 return rides;
+            case "band":
+                return band;
             case "copilot":
                 return copilot;
             case "bike":
@@ -529,10 +539,10 @@ public final class RideActivity extends Activity
                                 + " Press and hold a slot to change it.")
                 .stop(dock, "Everything else",
                         "Apps is every app on the phone, and swiping up opens it too. Rides is"
-                                + " your ride history. Copilot answers questions, typed or"
-                                + " spoken. Deck sends your rides home by themselves, to a"
-                                + " spare phone you leave there or to a MAXAPACITY Deck on a"
-                                + " Mac.")
+                                + " your ride history. Band streams an always-on map to a Xiaomi"
+                                + " Band 11. Copilot answers questions, typed or spoken. Deck sends"
+                                + " your rides home by themselves, to a spare phone you leave there"
+                                + " or to a MAXAPACITY Deck on a Mac.")
                 .stop(gear, "Settings",
                         "Strava, the crash alert, units and updates are in here. So is this"
                                 + " tour, whenever you want it again.")
@@ -559,11 +569,77 @@ public final class RideActivity extends Activity
     }
 
     @Override
+    public void pickBandLog() {
+        openBandDocument(REQ_BAND_LOG);
+    }
+
+    @Override
+    public void pickBandRpk() {
+        openBandDocument(REQ_BAND_RPK);
+    }
+
+    private void openBandDocument(int requestCode) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+            startActivityForResult(intent, requestCode);
+        } catch (ActivityNotFoundException e) {
+            say("No file picker is installed");
+        }
+    }
+
+    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_SPEECH || resultCode != RESULT_OK || data == null) return;
-        ArrayList<String> heard = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-        if (heard != null && !heard.isEmpty()) copilot.ask(heard.get(0), true);
+        if (resultCode != RESULT_OK || data == null) return;
+        if (requestCode == REQ_SPEECH) {
+            ArrayList<String> heard = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+            if (heard != null && !heard.isEmpty()) copilot.ask(heard.get(0), true);
+            return;
+        }
+        if (requestCode == REQ_BAND_LOG || requestCode == REQ_BAND_RPK) {
+            Uri uri = data.getData();
+            if (uri == null) return;
+            byte[] bytes = readDocumentBytes(uri);
+            if (bytes == null || bytes.length == 0) {
+                say("Could not read that file");
+                return;
+            }
+            BandLink link = BandLink.get(this);
+            if (requestCode == REQ_BAND_LOG) {
+                XiaomiBandSpp.Credentials creds = link.importMiFitnessBytes(bytes);
+                if (creds != null && creds.encryptKeyHex != null
+                        && !creds.encryptKeyHex.isEmpty()) {
+                    String suffix = (creds.mac != null && !creds.mac.isEmpty())
+                            ? " (" + creds.mac + ")" : "";
+                    say("Imported Band 11 key" + suffix);
+                } else {
+                    say("No Band 11 encryptKey found in that file");
+                }
+            } else {
+                link.installRpkBytes(bytes);
+                say("Installing Band app (" + Math.max(1, bytes.length / 1024) + " KB)");
+            }
+        }
+    }
+
+    private byte[] readDocumentBytes(Uri uri) {
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) return null;
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            int total = 0;
+            while ((n = in.read(buf)) >= 0) {
+                total += n;
+                if (total > 32 * 1024 * 1024) return null;
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        } catch (IOException | SecurityException e) {
+            return null;
+        }
     }
 
     @Override
@@ -1083,6 +1159,16 @@ public final class RideActivity extends Activity
     }
 
     @Override
+    public void withLocation(Runnable then) {
+        if (hasLocationPermission()) {
+            then.run();
+            return;
+        }
+        afterLocation = then;
+        requestLocation(false);
+    }
+
+    @Override
     public void withBluetooth(Runnable then) {
         if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
                 == PackageManager.PERMISSION_GRANTED
@@ -1135,10 +1221,13 @@ public final class RideActivity extends Activity
         }
         if (requestCode != REQ_LOCATION) return;
         boolean granted = hasLocationPermission();
+        Runnable then = afterLocation;
+        afterLocation = null;
         if (granted && startAfterGrant) {
             startRide();
         } else if (granted) {
             startPassiveGps();
+            if (then != null) then.run();
         } else {
             say("Location is needed for speed and ride recording");
         }
@@ -1432,6 +1521,7 @@ public final class RideActivity extends Activity
 
         drawer = new AppDrawer(this, this);
         rides = new RidesPanel(this, this);
+        band = new BandPanel(this, this);
         rideDetail = new RideDetailPanel(this, this);
         copilot = new CopilotView(this, this);
         bike = new BikePanel(this, this);
@@ -1441,6 +1531,7 @@ public final class RideActivity extends Activity
         settings = new SettingsPanel(this, this);
         panels.add(drawer);
         panels.add(rides);
+        panels.add(band);
         panels.add(copilot);
         panels.add(bike);
         panels.add(tune);
@@ -1564,6 +1655,7 @@ public final class RideActivity extends Activity
         dock = Ui.row(this);
         addDock(dock, Icons.LAYOUT_GRID, "Apps", v -> drawer.open());
         addDock(dock, Icons.ROUTE, "Rides", v -> rides.open());
+        addDock(dock, Icons.WATCH, "Band", v -> band.open());
         addDock(dock, Icons.SPARKLES, "Copilot", v -> copilot.open());
         addDock(dock, Icons.MONITOR, "Deck", v -> deck.open());
         root.addView(dock, Ui.top(this, Ui.matchWrap(), 4));
@@ -1588,6 +1680,8 @@ public final class RideActivity extends Activity
         item.addView(Ui.icon(this, icon, 22, Ui.TEXT));
         TextView l = Ui.small(this, name, Ui.TEXT_2);
         l.setTextSize(TypedValue.COMPLEX_UNIT_SP, Ui.T_LABEL);
+        l.setSingleLine(true);
+        l.setEllipsize(TextUtils.TruncateAt.END);
         l.setIncludeFontPadding(false);
         item.addView(l, Ui.top(this, Ui.wrap(), 6));
         item.setOnClickListener(click);

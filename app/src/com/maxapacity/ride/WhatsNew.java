@@ -66,6 +66,11 @@ final class WhatsNew {
 
     /** Newest first. */
     static final Note[] NOTES = {
+        new Note(16, "December 2026",
+                new Item(Icons.WATCH, "Always-on map on Xiaomi Band 11",
+                        "Open Band from the dock to stream an always-on free-ride map to your"
+                                + " Xiaomi Band 11 with no route required, complete with live"
+                                + " bike battery and power HUD.")),
         new Note(15, "December 2026",
                 new Item(Icons.CIRCLE_CHECK, "Know your rides got home",
                         "When rides reach your Deck with the phone in your pocket, a quiet notice"

@@ -1,0 +1,10 @@
+<script>
+export default {
+  onCreate() {
+    console.info('[MAXAPACITY] Band 11 QuickApp created')
+  },
+  onDestroy() {
+    console.info('[MAXAPACITY] Band 11 QuickApp destroyed')
+  }
+}
+</script>
