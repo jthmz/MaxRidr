@@ -786,7 +786,7 @@ final class XiaomiBandSpp {
         if (adapter != null) {
             try {
                 adapter.cancelDiscovery();
-            } catch (SecurityException | RuntimeException ignored) {
+            } catch (RuntimeException ignored) {
             }
         }
 
@@ -798,7 +798,7 @@ final class XiaomiBandSpp {
             devType = device.getType();
             ParcelUuid[] uuids = device.getUuids();
             uuidsStr = Arrays.toString(uuids);
-        } catch (SecurityException | RuntimeException ignored) {
+        } catch (RuntimeException ignored) {
         }
         log("[RFCOMM] Target " + safeDeviceName(device) + " (" + device.getAddress()
                 + ") bondState=" + bondState + " type=" + devType + " uuids=" + uuidsStr);
