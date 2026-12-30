@@ -5,6 +5,8 @@ import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothSocket;
 import android.content.Context;
+import android.os.ParcelUuid;
+import android.util.Log;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -15,6 +17,8 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -25,6 +29,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
@@ -108,8 +113,11 @@ final class XiaomiBandSpp {
 
     private static final int L1_ACK_TIMEOUT_MS = 1800;
     private static final int L1_MAX_RETRIES = 3;
+    private static final int PROBE_TIMEOUT_MS = 1500;
     private static final int HANDSHAKE_TIMEOUT_MS = 8000;
     private static final int INSTALL_RESULT_TIMEOUT_MS = 45000;
+    private static final int MAX_L1_PAYLOAD_LEN = 16384;
+    private static final char[] HEX_CHARS = "0123456789ABCDEF".toCharArray();
 
     // Log parsing patterns: strictly prioritize encryptKey first!
     private static final Pattern PAT_ENCRYPT_KEY = Pattern.compile(
@@ -169,8 +177,13 @@ final class XiaomiBandSpp {
     private final Object ackLock = new Object();
     private final Object waiterLock = new Object();
 
+    private final AtomicInteger sessionGen = new AtomicInteger(0);
+    private final AtomicInteger readerGen = new AtomicInteger(0);
+    private final AtomicInteger txSeq = new AtomicInteger(0);
+
     private volatile int state = STATE_DISCONNECTED;
     private volatile boolean closing;
+    private volatile boolean readerDead = false;
     private volatile BluetoothSocket socket;
     private volatile InputStream inStream;
     private volatile OutputStream outStream;
@@ -181,14 +194,17 @@ final class XiaomiBandSpp {
     private volatile byte[] decKey;
     private volatile byte[] encNonce;
     private volatile byte[] decNonce;
-    private volatile String appFingerprint = "";
+    private volatile byte[] appFingerprint;
 
-    // Outgoing L1 DATA sequence & ACK state.
-    private int txSeq;
+    // Outgoing L1 DATA ACK state.
     private int pendingAckSeq = -1;
     private int ackResult; // 0 = waiting, 1 = ACK, -1 = NAK
 
     // Synchronous response waiters keyed by protocol stage.
+    private byte[] waiterProbe;
+    private boolean probeSawV2;
+    private boolean waitingProbe;
+
     private byte[] waiterL1StartRsp;
     private boolean waitingL1StartRsp;
 
@@ -223,7 +239,7 @@ final class XiaomiBandSpp {
         return state == STATE_CONNECTED;
     }
 
-    String getAppFingerprint() {
+    byte[] getAppFingerprint() {
         return appFingerprint;
     }
 
@@ -233,22 +249,30 @@ final class XiaomiBandSpp {
 
     void connect(Credentials creds) {
         if (creds == null || creds.encryptKeyHex == null || creds.encryptKeyHex.trim().length() != 32) {
-            setState(STATE_ERROR, "Missing 32-hex encryptKey");
+            setStateForce(STATE_ERROR, "Missing 32-hex encryptKey");
             return;
         }
         final byte[] authKey;
         try {
             authKey = hexToBytes(creds.encryptKeyHex.trim());
         } catch (IllegalArgumentException e) {
-            setState(STATE_ERROR, "Invalid encryptKey hex");
+            setStateForce(STATE_ERROR, "Invalid encryptKey hex");
             return;
         }
 
         disconnect();
+        final int gen = sessionGen.incrementAndGet();
         closing = false;
-        setState(STATE_CONNECTING, "Connecting to Band 11...");
+        encKey = null;
+        decKey = null;
+        encNonce = null;
+        decNonce = null;
+        appFingerprint = null;
+        readerDead = false;
+        txSeq.set(0);
+        setState(STATE_CONNECTING, "Connecting to Band 11...", gen);
 
-        Thread t = new Thread(() -> runSession(creds, authKey), "XiaomiBandSpp");
+        Thread t = new Thread(() -> runSession(creds, authKey, gen), "XiaomiBandSpp");
         t.setDaemon(true);
         ioThread = t;
         t.start();
@@ -256,25 +280,29 @@ final class XiaomiBandSpp {
 
     void disconnect() {
         closing = true;
+        sessionGen.incrementAndGet();
+        readerGen.incrementAndGet();
+        readerDead = true;
+        encKey = null;
+        decKey = null;
+        encNonce = null;
+        decNonce = null;
+        appFingerprint = null;
         BluetoothSocket s = socket;
         socket = null;
         inStream = null;
         outStream = null;
-        if (s != null) {
-            try {
-                s.close();
-            } catch (IOException ignored) {
-            }
-        }
+        closeSocketQuietly(s);
         wakeAllWaiters();
         if (state != STATE_DISCONNECTED) {
-            setState(STATE_DISCONNECTED, "Disconnected");
+            setStateForce(STATE_DISCONNECTED, "Disconnected");
         }
     }
 
     /** Sends a UTF-8 JSON message to the Band 11 Vela app via THIRDPARTY_APP 20/8. */
     boolean sendJson(String json) {
-        if (state != STATE_CONNECTED || json == null) {
+        final int gen = sessionGen.get();
+        if (state != STATE_CONNECTED || json == null || readerDead || closing) {
             return false;
         }
         try {
@@ -283,16 +311,17 @@ final class XiaomiBandSpp {
             byte[] tpa = encodeLengthDelimited(8, msgBody);
             byte[] wp = encodeWearPacket(WP_TYPE_THIRDPARTY_APP, TPA_ID_SEND_MESSAGE,
                     WP_FIELD_THIRDPARTY_APP, tpa);
-            return sendEncryptedPb(wp);
+            return sendEncryptedPb(wp, gen);
         } catch (Exception e) {
-            log("sendJson failed: " + e.getMessage());
+            log("[Apps 20/8] sendJson failed: " + e.getMessage());
             return false;
         }
     }
 
     /** Launches {@code com.maxapacity.ride} on the Band 11 via THIRDPARTY_APP 20/4. */
     boolean launchApp() {
-        if (state != STATE_CONNECTED) {
+        final int gen = sessionGen.get();
+        if (state != STATE_CONNECTED || readerDead || closing) {
             return false;
         }
         try {
@@ -300,13 +329,13 @@ final class XiaomiBandSpp {
             byte[] tpa = encodeLengthDelimited(1, info);
             byte[] wp = encodeWearPacket(WP_TYPE_THIRDPARTY_APP, TPA_ID_LAUNCH_APP,
                     WP_FIELD_THIRDPARTY_APP, tpa);
-            boolean ok = sendEncryptedPb(wp);
+            boolean ok = sendEncryptedPb(wp, gen);
             if (ok) {
-                log("Sent launchApp (20/4) for " + BAND_APP_PACKAGE);
+                log("[Apps 20/4] Sent launchApp for " + BAND_APP_PACKAGE);
             }
             return ok;
         } catch (Exception e) {
-            log("launchApp failed: " + e.getMessage());
+            log("[Apps 20/4] launchApp failed: " + e.getMessage());
             return false;
         }
     }
@@ -317,7 +346,8 @@ final class XiaomiBandSpp {
      * result, refreshes the 20/0 fingerprint, and launches the app via 20/4.
      */
     boolean sideloadRpk(byte[] rpkBytes) {
-        if (state != STATE_CONNECTED) {
+        final int gen = sessionGen.get();
+        if (state != STATE_CONNECTED || readerDead || closing) {
             notifyInstallProgress(0, "Band not connected");
             return false;
         }
@@ -335,7 +365,7 @@ final class XiaomiBandSpp {
                 if (meta.pkg != null && !meta.pkg.isEmpty()) pkg = meta.pkg;
                 if (meta.versionCode > 0) versionCode = meta.versionCode;
             }
-            log("Sideloading " + pkg + " v" + versionCode + " (" + rpkBytes.length + " bytes)");
+            log("[Install] Sideloading " + pkg + " v" + versionCode + " (" + rpkBytes.length + " bytes)");
             notifyInstallProgress(2, "Requesting install...");
 
             // 2. Send 20/1 AppInstaller.Request -> await Response.
@@ -350,11 +380,14 @@ final class XiaomiBandSpp {
                 waiterTpa1 = null;
                 waitingTpa1 = true;
             }
-            if (!sendEncryptedPb(wpInstall)) {
+            if (!sendEncryptedPb(wpInstall, gen)) {
+                synchronized (waiterLock) {
+                    waitingTpa1 = false;
+                }
                 notifyInstallProgress(0, "Install request failed");
                 return false;
             }
-            byte[] tpa1Rsp = awaitWaiter(() -> waiterTpa1, HANDSHAKE_TIMEOUT_MS);
+            byte[] tpa1Rsp = awaitWaiter(() -> waiterTpa1, HANDSHAKE_TIMEOUT_MS, gen);
             synchronized (waiterLock) {
                 waitingTpa1 = false;
             }
@@ -364,6 +397,7 @@ final class XiaomiBandSpp {
             }
             int installCode = extractFirstVarint(tpa1Rsp, 0);
             if (installCode != 0) {
+                log("[Install] Band rejected 20/1 install (code " + installCode + ")");
                 notifyInstallProgress(0, "Band rejected install (code " + installCode + ")");
                 return false;
             }
@@ -383,11 +417,14 @@ final class XiaomiBandSpp {
                 waiterMass0 = null;
                 waitingMass0 = true;
             }
-            if (!sendEncryptedPb(wpMass)) {
+            if (!sendEncryptedPb(wpMass, gen)) {
+                synchronized (waiterLock) {
+                    waitingMass0 = false;
+                }
                 notifyInstallProgress(0, "MASS prepare send failed");
                 return false;
             }
-            byte[] massRsp = awaitWaiter(() -> waiterMass0, HANDSHAKE_TIMEOUT_MS);
+            byte[] massRsp = awaitWaiter(() -> waiterMass0, HANDSHAKE_TIMEOUT_MS, gen);
             synchronized (waiterLock) {
                 waitingMass0 = false;
             }
@@ -418,6 +455,7 @@ final class XiaomiBandSpp {
                 }
             }
             if (prepareStatus != 0 && prepareStatus != 1) {
+                log("[Install] MASS prepare error (" + prepareStatus + ")");
                 notifyInstallProgress(0, "MASS prepare error (" + prepareStatus + ")");
                 return false;
             }
@@ -438,6 +476,7 @@ final class XiaomiBandSpp {
 
             int fragMax = Math.max(256, Math.min(4090, expectedSliceLength - 6));
             int totalParts = (blob.length + fragMax - 1) / fragMax;
+            log("[Install] Uploading MASS blob (" + blob.length + "B in " + totalParts + " parts)");
 
             // Arm 20/2 install result waiter before final chunk so we cannot miss it.
             synchronized (waiterLock) {
@@ -457,10 +496,11 @@ final class XiaomiBandSpp {
                 l2[5] = (byte) ((part >>> 8) & 0xFF);
                 System.arraycopy(blob, start, l2, 6, len);
 
-                if (!sendL1DataWithAck(l2)) {
+                if (!sendL1DataWithAck(l2, gen)) {
                     synchronized (waiterLock) {
                         waitingTpa2 = false;
                     }
+                    log("[Install] Transfer failed at part " + part + "/" + totalParts);
                     notifyInstallProgress(0, "Transfer failed at part " + part + "/" + totalParts);
                     return false;
                 }
@@ -470,24 +510,27 @@ final class XiaomiBandSpp {
 
             // 5. Wait for 20/2 REPORT_INSTALL_RESULT.
             notifyInstallProgress(92, "Installing on Band 11...");
-            byte[] tpa2Result = awaitWaiter(() -> waiterTpa2, INSTALL_RESULT_TIMEOUT_MS);
+            byte[] tpa2Result = awaitWaiter(() -> waiterTpa2, INSTALL_RESULT_TIMEOUT_MS, gen);
             synchronized (waiterLock) {
                 waitingTpa2 = false;
             }
             if (tpa2Result == null) {
+                log("[Install] Timed out waiting for 20/2 install result");
                 notifyInstallProgress(0, "Timed out waiting for install result");
                 return false;
             }
 
             int resultCode = extractInstallResultCode(tpa2Result);
             if (resultCode != 0) {
+                log("[Install] Band reported install failure (code " + resultCode + ")");
                 notifyInstallProgress(0, "Install failed (code " + resultCode + ")");
                 return false;
             }
 
             // 6. Refresh 20/0 fingerprint and launch 20/4.
+            log("[Install] Install succeeded — refreshing 20/0 fingerprint and launching");
             notifyInstallProgress(96, "Refreshing app fingerprint...");
-            requestInstalledList();
+            requestInstalledList(gen);
             launchApp();
             notifyInstallProgress(100, "Installed & launched");
             return true;
@@ -497,7 +540,7 @@ final class XiaomiBandSpp {
                 waitingTpa2 = false;
                 waitingMass0 = false;
             }
-            log("sideloadRpk error: " + e.getMessage());
+            log("[Install] sideloadRpk error: " + e.getMessage());
             notifyInstallProgress(0, "Sideload error: " + e.getMessage());
             return false;
         }
@@ -507,229 +550,485 @@ final class XiaomiBandSpp {
     // Connection, Handshake & Reader Loop
     // =========================================================================
 
-    private void runSession(Credentials creds, byte[] authKey) {
+    private void runSession(Credentials creds, byte[] authKey, int gen) {
         BluetoothSocket sock = null;
+        Thread reader = null;
         try {
             BluetoothDevice device = resolveDevice(creds.mac);
             if (device == null) {
-                setState(STATE_ERROR, "Band not found in bonded Bluetooth devices");
+                setState(STATE_ERROR, "Band not found in bonded Bluetooth devices", gen);
                 return;
             }
-            log("Opening RFCOMM SPP to " + safeDeviceName(device) + " (" + device.getAddress() + ")");
 
-            sock = openRfcommSocket(device);
-            socket = sock;
-            inStream = sock.getInputStream();
-            outStream = sock.getOutputStream();
+            byte[] startRsp = null;
+            boolean needDirectFallback = false;
 
-            // Step 0: Send exact 11-byte SPP v1 probe and read version response.
-            log("Sending SPP v1 probe...");
-            writeRaw(SPP_V1_PROBE);
-
-            byte[] prefetchedV2Header = readProbeResponse(inStream);
-
-            // Start background L1 reader thread so ACKs and responses are processed asynchronously.
-            final InputStream readerIn = inStream;
-            final byte[] initialHeader = prefetchedV2Header;
-            Thread reader = new Thread(() -> runReaderLoop(readerIn, initialHeader), "XiaomiBandSpp-RX");
-            reader.setDaemon(true);
-            reader.start();
-
-            // Step 1: L1StartReq (type=2, seq=0) -> await CMD_L1_START_RSP.
-            setState(STATE_AUTH, "Starting SPP v2 link...");
-            synchronized (waiterLock) {
-                waiterL1StartRsp = null;
-                waitingL1StartRsp = true;
+            // --- Attempt A: SPP v1 probe (BA DC FE) -> v2 L1StartReq ---
+            log("[RFCOMM] Attempt A (v1 probe -> L1Start) to " + safeDeviceName(device)
+                    + " (" + device.getAddress() + ")");
+            sock = openRfcommSocket(device, gen);
+            if (closing || gen != sessionGen.get()) {
+                return;
             }
-            txSeq = 0;
-            writeRaw(buildL1Frame(L1_TYPE_CMD, 0, L1_START_REQ_PAYLOAD));
+            attachSocket(sock);
+            reader = startReaderThread(inStream, gen);
 
-            byte[] startRsp = awaitWaiter(() -> waiterL1StartRsp, HANDSHAKE_TIMEOUT_MS);
             synchronized (waiterLock) {
-                waitingL1StartRsp = false;
+                waiterProbe = null;
+                probeSawV2 = false;
+                waitingProbe = true;
+            }
+
+            log("[Probe] TX SPP v1 probe (11B): " + bytesToHexPrefix(SPP_V1_PROBE, 16));
+            boolean probeWriteOk = true;
+            try {
+                writeRaw(SPP_V1_PROBE);
+            } catch (IOException e) {
+                log("[Probe] TX v1 probe failed: " + e.getMessage());
+                probeWriteOk = false;
+            }
+
+            boolean gotV1Reply = false;
+            boolean gotV2Reply = false;
+            if (probeWriteOk) {
+                long probeDeadline = System.currentTimeMillis() + PROBE_TIMEOUT_MS;
+                synchronized (waiterLock) {
+                    while (!closing && !readerDead && gen == sessionGen.get()
+                            && waiterProbe == null && !probeSawV2) {
+                        long rem = probeDeadline - System.currentTimeMillis();
+                        if (rem <= 0) {
+                            break;
+                        }
+                        try {
+                            waiterLock.wait(rem);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                    gotV1Reply = (waiterProbe != null);
+                    gotV2Reply = probeSawV2;
+                    waitingProbe = false;
+                }
+            } else {
+                synchronized (waiterLock) {
+                    waitingProbe = false;
+                }
+            }
+
+            if (closing || gen != sessionGen.get()) {
+                return;
+            }
+
+            if (!probeWriteOk || (readerDead && !gotV1Reply && !gotV2Reply)) {
+                log("[Probe] Socket died right after v1 probe — switching to Attempt B (direct Vela-v5 L1StartReq)");
+                needDirectFallback = true;
+            } else {
+                if (gotV1Reply) {
+                    log("[Probe] SPP v1 probe accepted — sending L1StartReq");
+                } else if (gotV2Reply) {
+                    log("[Probe] Direct A5 A5 received during probe — sending L1StartReq");
+                } else {
+                    log("[Probe] No v1 reply within " + PROBE_TIMEOUT_MS
+                            + "ms (socket alive) — sending L1StartReq");
+                }
+
+                setState(STATE_AUTH, "Starting SPP v2 link...", gen);
+                synchronized (waiterLock) {
+                    waiterL1StartRsp = null;
+                    waitingL1StartRsp = true;
+                }
+                txSeq.set(0);
+                byte[] startFrame = buildL1Frame(L1_TYPE_CMD, 0, L1_START_REQ_PAYLOAD);
+                log("[L1Start] TX L1StartReq (" + startFrame.length + "B): "
+                        + bytesToHexPrefix(startFrame, 16));
+                boolean startWriteOk = true;
+                try {
+                    writeRaw(startFrame);
+                } catch (IOException e) {
+                    log("[L1Start] TX L1StartReq failed: " + e.getMessage());
+                    startWriteOk = false;
+                }
+
+                if (startWriteOk) {
+                    startRsp = awaitWaiter(() -> waiterL1StartRsp,
+                            gotV1Reply ? HANDSHAKE_TIMEOUT_MS : 4000, gen);
+                }
+                synchronized (waiterLock) {
+                    waitingL1StartRsp = false;
+                }
+
+                if (startRsp == null && !closing && gen == sessionGen.get() && !gotV1Reply) {
+                    log("[L1Start] Attempt A got no L1StartRsp (readerDead=" + readerDead
+                            + ") — switching to Attempt B (direct Vela-v5 L1StartReq)");
+                    needDirectFallback = true;
+                }
+            }
+
+            // --- Attempt B: Direct Vela-v5 L1StartReq without BA DC FE ---
+            if (needDirectFallback && !closing && gen == sessionGen.get()) {
+                readerGen.incrementAndGet();
+                closeSocketQuietly(sock);
+                if (socket == sock) {
+                    socket = null;
+                    inStream = null;
+                    outStream = null;
+                }
+                sock = null;
+                if (reader != null) {
+                    try {
+                        reader.join(500);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    reader = null;
+                }
+
+                sleepQuietly(350);
+                if (closing || gen != sessionGen.get()) {
+                    return;
+                }
+
+                log("[RFCOMM] Attempt B (direct Vela-v5 L1StartReq) to "
+                        + safeDeviceName(device) + " (" + device.getAddress() + ")");
+                sock = openRfcommSocket(device, gen);
+                if (closing || gen != sessionGen.get()) {
+                    return;
+                }
+                attachSocket(sock);
+                reader = startReaderThread(inStream, gen);
+
+                setState(STATE_AUTH, "Starting SPP v2 link...", gen);
+                synchronized (waiterLock) {
+                    waiterL1StartRsp = null;
+                    waitingL1StartRsp = true;
+                }
+                txSeq.set(0);
+                byte[] startFrame = buildL1Frame(L1_TYPE_CMD, 0, L1_START_REQ_PAYLOAD);
+                log("[L1Start] TX direct L1StartReq (" + startFrame.length + "B): "
+                        + bytesToHexPrefix(startFrame, 16));
+                writeRaw(startFrame);
+
+                startRsp = awaitWaiter(() -> waiterL1StartRsp, HANDSHAKE_TIMEOUT_MS, gen);
+                synchronized (waiterLock) {
+                    waitingL1StartRsp = false;
+                }
+            }
+
+            if (closing || gen != sessionGen.get()) {
+                return;
             }
             if (startRsp == null) {
                 throw new IOException("Timed out waiting for CMD_L1_START_RSP");
             }
-            log("Received CMD_L1_START_RSP (" + startRsp.length + " bytes)");
+            log("[L1Start] Received CMD_L1_START_RSP (" + startRsp.length + "B): "
+                    + bytesToHexPrefix(startRsp, 16));
 
             // Step 2: Proto2 WearPacket Auth (1/26 Verify -> HKDF -> 1/27 Confirm).
-            setState(STATE_AUTH, "Authenticating Band 11...");
-            performAuthHandshake(authKey);
+            setState(STATE_AUTH, "Authenticating Band 11...", gen);
+            performAuthHandshake(authKey, gen);
 
-            setState(STATE_CONNECTED, "Connected to " + safeDeviceName(device));
-            log("SPP v2 authenticated and connected");
+            // Step 3: Fetch installed list (20/0) BEFORE STATE_CONNECTED so appFingerprint is ready for HELLO (20/8).
+            requestInstalledList(gen);
 
-            // Step 3: Fetch installed list (20/0) right after auth to capture fingerprint.
-            requestInstalledList();
+            if (closing || gen != sessionGen.get() || readerDead) {
+                throw new IOException("Connection closed during startup");
+            }
+
+            setState(STATE_CONNECTED, "Connected to " + safeDeviceName(device), gen);
+            log("[Auth 1/27] SPP v2 authenticated and connected");
 
             // Keep session thread alive until reader ends.
-            reader.join();
+            if (reader != null) {
+                reader.join();
+            }
         } catch (Exception e) {
-            if (!closing) {
-                log("Session error: " + e.getMessage());
-                setState(STATE_ERROR, e.getMessage() != null ? e.getMessage() : "Connection failed");
+            if (!closing && gen == sessionGen.get()) {
+                String msg = e.getMessage() != null ? e.getMessage() : "Connection failed";
+                log("[RFCOMM] Session error: " + msg);
+                setState(STATE_ERROR, msg, gen);
             }
         } finally {
-            if (sock != null) {
-                try {
-                    sock.close();
-                } catch (IOException ignored) {
+            closeSocketQuietly(sock);
+            if (gen == sessionGen.get()) {
+                if (socket == sock) {
+                    socket = null;
+                    inStream = null;
+                    outStream = null;
                 }
-            }
-            if (socket == sock) {
-                socket = null;
-                inStream = null;
-                outStream = null;
-            }
-            wakeAllWaiters();
-            if (!closing && state == STATE_CONNECTED) {
-                setState(STATE_DISCONNECTED, "Link closed");
+                readerDead = true;
+                wakeAllWaiters(gen);
+                if (!closing && state == STATE_CONNECTED) {
+                    setState(STATE_DISCONNECTED, "Link closed", gen);
+                }
             }
         }
     }
 
-    private BluetoothSocket openRfcommSocket(BluetoothDevice device) throws IOException {
-        try {
-            BluetoothSocket s = device.createRfcommSocketToServiceRecord(SPP_UUID);
+    private void attachSocket(BluetoothSocket sock) throws IOException {
+        socket = sock;
+        inStream = sock.getInputStream();
+        outStream = sock.getOutputStream();
+    }
+
+    private Thread startReaderThread(InputStream in, int gen) {
+        final int rGen = readerGen.incrementAndGet();
+        readerDead = false;
+        Thread reader = new Thread(() -> runReaderLoop(in, gen, rGen), "XiaomiBandSpp-RX");
+        reader.setDaemon(true);
+        reader.start();
+        return reader;
+    }
+
+    private BluetoothSocket openRfcommSocket(BluetoothDevice device, int gen) throws IOException {
+        BluetoothAdapter adapter = getBluetoothAdapter(context);
+        if (adapter != null) {
             try {
-                s.connect();
-                return s;
-            } catch (IOException firstErr) {
-                try {
-                    s.close();
-                } catch (IOException ignored) {
-                }
-                log("Secure RFCOMM failed (" + firstErr.getMessage() + "), trying insecure RFCOMM");
+                adapter.cancelDiscovery();
+            } catch (SecurityException | RuntimeException ignored) {
             }
-        } catch (SecurityException se) {
-            throw new IOException("Bluetooth permission denied", se);
         }
 
+        int bondState = -1;
+        int devType = -1;
+        String uuidsStr = "unavailable";
         try {
-            BluetoothSocket insecure = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
-            insecure.connect();
-            return insecure;
-        } catch (SecurityException se) {
-            throw new IOException("Bluetooth permission denied", se);
+            bondState = device.getBondState();
+            devType = device.getType();
+            ParcelUuid[] uuids = device.getUuids();
+            uuidsStr = Arrays.toString(uuids);
+        } catch (SecurityException | RuntimeException ignored) {
         }
+        log("[RFCOMM] Target " + safeDeviceName(device) + " (" + device.getAddress()
+                + ") bondState=" + bondState + " type=" + devType + " uuids=" + uuidsStr);
+
+        final String[] labels = {
+                "secure SDP",
+                "insecure SDP",
+                "secure ch5 (reflect)",
+                "insecure ch5 (reflect)",
+                "insecure ch1 (reflect)"
+        };
+
+        Throwable lastErr = null;
+        boolean sawBusyOrClosed = false;
+
+        for (int i = 0; i < labels.length; i++) {
+            if (closing || gen != sessionGen.get()) {
+                throw new IOException("Connection cancelled");
+            }
+            BluetoothSocket candidate = null;
+            try {
+                switch (i) {
+                    case 0:
+                        candidate = device.createRfcommSocketToServiceRecord(SPP_UUID);
+                        break;
+                    case 1:
+                        candidate = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
+                        break;
+                    case 2:
+                        candidate = invokeReflectRfcomm(device, "createRfcommSocket", 5);
+                        break;
+                    case 3:
+                        candidate = invokeReflectRfcomm(device, "createInsecureRfcommSocket", 5);
+                        break;
+                    case 4:
+                        candidate = invokeReflectRfcomm(device, "createInsecureRfcommSocket", 1);
+                        break;
+                    default:
+                        break;
+                }
+                if (candidate == null) {
+                    throw new IOException("Null RFCOMM socket returned");
+                }
+                candidate.connect();
+                log("[RFCOMM] Connected via " + labels[i]);
+                return candidate;
+            } catch (SecurityException se) {
+                closeSocketQuietly(candidate);
+                throw new IOException("Bluetooth permission denied", se);
+            } catch (Throwable err) {
+                closeSocketQuietly(candidate);
+                Throwable cause = (err instanceof InvocationTargetException && err.getCause() != null)
+                        ? err.getCause() : err;
+                if (cause instanceof SecurityException) {
+                    throw new IOException("Bluetooth permission denied", cause);
+                }
+                lastErr = cause;
+                String msg = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
+                log("[RFCOMM] " + labels[i] + " failed: " + msg);
+                String lower = msg.toLowerCase(Locale.US);
+                if (lower.contains("bt socket closed")
+                        || lower.contains("read return -4")
+                        || lower.contains("read failed")) {
+                    sawBusyOrClosed = true;
+                }
+                if (i < labels.length - 1 && !closing && gen == sessionGen.get()) {
+                    sleepQuietly(250);
+                }
+            }
+        }
+
+        if (sawBusyOrClosed) {
+            throw new IOException(
+                    "RFCOMM busy/closed (-4) — force-stop Mi Fitness first, then retry", lastErr);
+        }
+        String errMsg = (lastErr != null && lastErr.getMessage() != null)
+                ? lastErr.getMessage() : "RFCOMM connection failed";
+        throw new IOException(errMsg, lastErr);
     }
 
-    /**
-     * Reads the Step 0 probe reply. Accepts either an SPP v1 frame whose payload
-     * reports version >= 2 (returns {@code null}) or a direct {@code A5 A5} v2
-     * header (returns the 2-byte magic prefix so the reader loop consumes it).
-     */
-    private byte[] readProbeResponse(InputStream in) throws IOException {
-        int prev = -1;
-        int scanned = 0;
-        while (!closing && scanned < 256) {
-            int b = in.read();
-            if (b < 0) {
-                throw new EOFException("EOF during SPP probe");
-            }
-            scanned++;
-            if (prev == 0xA5 && b == 0xA5) {
-                log("Direct SPP v2 frame received in probe reply");
-                return new byte[]{(byte) 0xA5, (byte) 0xA5};
-            }
-            if (prev == 0xBA && b == 0xDC) {
-                int b2 = in.read();
-                if (b2 != 0xFE) {
-                    prev = b2;
-                    continue;
-                }
-                // v1 frame after BA DC FE: flags(1) + type(2) + lenLE16(2) + payload(len) + crc(2) + EF(1)
-                byte[] hdr = readExact(in, 5);
-                int payloadLen = (hdr[3] & 0xFF) | ((hdr[4] & 0xFF) << 8);
-                if (payloadLen > 1024) {
-                    throw new IOException("Invalid SPP v1 probe response length: " + payloadLen);
-                }
-                byte[] payload = payloadLen > 0 ? readExact(in, payloadLen) : new byte[0];
-                readExact(in, 3); // crc16(2) + 0xEF(1)
-
-                int ver = 0;
-                for (byte pv : payload) {
-                    int u = pv & 0xFF;
-                    if (u >= 2) {
-                        ver = u;
-                        break;
-                    }
-                }
-                if (payload.length > 0 && ver < 2) {
-                    throw new IOException("Watch reported SPP version < 2: " + (payload[0] & 0xFF));
-                }
-                log("SPP v1 probe accepted (v2 supported, " + payload.length + "B payload)");
-                return null;
-            }
-            prev = b;
-        }
-        throw new IOException("Unrecognized SPP probe response");
+    private static BluetoothSocket invokeReflectRfcomm(
+            BluetoothDevice device, String methodName, int channel)
+            throws NoSuchMethodException, IllegalAccessException, InvocationTargetException {
+        Method m = device.getClass().getMethod(methodName, int.class);
+        return (BluetoothSocket) m.invoke(device, channel);
     }
 
-    private void runReaderLoop(InputStream in, byte[] prefetchedMagic) {
+    private void runReaderLoop(InputStream in, int gen, int rGen) {
         try {
-            boolean haveMagic = (prefetchedMagic != null && prefetchedMagic.length == 2);
-            while (!closing) {
-                if (!haveMagic) {
-                    if (!syncToA5A5(in)) {
-                        break;
-                    }
+            int prev2 = -1;
+            int prev1 = -1;
+            while (!closing && gen == sessionGen.get() && rGen == readerGen.get()) {
+                int b = in.read();
+                if (b < 0) {
+                    break;
                 }
-                haveMagic = false;
 
-                byte[] hdr = readExact(in, 6);
-                int typeAndFrx = hdr[0] & 0xFF;
-                int type = typeAndFrx & 0x0F;
-                boolean frx = (typeAndFrx & 0xF0) != 0;
-                int seq = hdr[1] & 0xFF;
-                int len = (hdr[2] & 0xFF) | ((hdr[3] & 0xFF) << 8);
-                int expectedCrc = (hdr[4] & 0xFF) | ((hdr[5] & 0xFF) << 8);
+                // Recognize SPP v2 L1 frame magic: A5 A5
+                if (prev1 == 0xA5 && b == 0xA5) {
+                    prev2 = -1;
+                    prev1 = -1;
 
-                byte[] payload = len > 0 ? readExact(in, len) : new byte[0];
+                    byte[] hdr = readExact(in, 6);
+                    int typeAndFrx = hdr[0] & 0xFF;
+                    int type = typeAndFrx & 0x0F;
+                    boolean frx = (typeAndFrx & 0xF0) != 0;
+                    int seq = hdr[1] & 0xFF;
+                    int len = (hdr[2] & 0xFF) | ((hdr[3] & 0xFF) << 8);
+                    int expectedCrc = (hdr[4] & 0xFF) | ((hdr[5] & 0xFF) << 8);
 
-                if (len > 0) {
-                    int actualCrc = crc16Arc(payload);
-                    if (actualCrc != expectedCrc) {
-                        log(String.format(Locale.US,
-                                "L1 CRC mismatch seq=%d exp=0x%04X got=0x%04X",
-                                seq, expectedCrc, actualCrc));
+                    if (len > MAX_L1_PAYLOAD_LEN) {
+                        log("[L1Start] Dropping oversized L1 frame len=" + len + " seq=" + seq
+                                + " hdr=" + bytesToHexPrefix(hdr, 6));
                         continue;
                     }
-                }
 
-                if (type == L1_TYPE_ACK) {
-                    onL1Ack(seq, true);
-                } else if (type == L1_TYPE_NAK) {
-                    onL1Ack(seq, false);
-                } else if (type == L1_TYPE_CMD) {
-                    if (payload.length > 0 && payload[0] == 0x02) {
+                    byte[] payload = len > 0 ? readExact(in, len) : new byte[0];
+
+                    if (gen != sessionGen.get() || rGen != readerGen.get()) {
+                        break;
+                    }
+
+                    if (len > 0) {
+                        int actualCrc = crc16Arc(payload);
+                        if (actualCrc != expectedCrc) {
+                            log(String.format(Locale.US,
+                                    "[L1Start] L1 CRC mismatch seq=%d exp=0x%04X got=0x%04X",
+                                    seq, expectedCrc, actualCrc));
+                            continue;
+                        }
+                    }
+
+                    if (waitingProbe) {
                         synchronized (waiterLock) {
-                            if (waitingL1StartRsp) {
-                                waiterL1StartRsp = payload;
+                            if (waitingProbe && !probeSawV2) {
+                                probeSawV2 = true;
+                                log("[Probe] RX direct A5 A5 (type=" + type + " seq=" + seq
+                                        + " len=" + len + "): " + bytesToHexPrefix(hdr, 6)
+                                        + (payload.length > 0 ? " | " + bytesToHexPrefix(payload, 10) : ""));
                                 waiterLock.notifyAll();
                             }
                         }
                     }
-                } else if (type == L1_TYPE_DATA) {
-                    // Immediately ACK incoming non-frx DATA using dedicated rawWriteLock.
-                    if (!frx) {
-                        sendL1Ack(seq);
+
+                    if (type == L1_TYPE_ACK) {
+                        onL1Ack(seq, true, gen);
+                    } else if (type == L1_TYPE_NAK) {
+                        onL1Ack(seq, false, gen);
+                    } else if (type == L1_TYPE_CMD) {
+                        log("[L1Start] RX L1 CMD (" + payload.length + "B): "
+                                + bytesToHexPrefix(payload, 16));
+                        if (payload.length > 0 && payload[0] == 0x02) {
+                            synchronized (waiterLock) {
+                                if (waitingL1StartRsp) {
+                                    waiterL1StartRsp = payload;
+                                    waiterLock.notifyAll();
+                                }
+                            }
+                        }
+                    } else if (type == L1_TYPE_DATA) {
+                        // Immediately ACK incoming non-frx DATA using dedicated rawWriteLock.
+                        if (!frx) {
+                            sendL1Ack(seq);
+                        }
+                        handleL2Frame(payload, gen);
                     }
-                    handleL2Frame(payload);
+                    continue;
                 }
+
+                // Recognize legacy SPP v1 probe frame magic: BA DC FE ... EF
+                if (prev2 == 0xBA && prev1 == 0xDC && b == 0xFE) {
+                    prev2 = -1;
+                    prev1 = -1;
+
+                    // v1 frame after BA DC FE: flags(1) + type(2) + lenLE16(2) + payload(len) + crc(2) + EF(1)
+                    byte[] hdr = readExact(in, 5);
+                    int payloadLen = (hdr[3] & 0xFF) | ((hdr[4] & 0xFF) << 8);
+                    if (payloadLen > 1024) {
+                        log("[Probe] Invalid SPP v1 probe length: " + payloadLen);
+                        continue;
+                    }
+                    byte[] payload = payloadLen > 0 ? readExact(in, payloadLen) : new byte[0];
+                    byte[] tail = readExact(in, 3); // crc16(2) + 0xEF(1)
+
+                    if (gen != sessionGen.get() || rGen != readerGen.get()) {
+                        break;
+                    }
+
+                    byte[] rawHeader = concat(
+                            new byte[]{(byte) 0xBA, (byte) 0xDC, (byte) 0xFE}, hdr, payload, tail);
+                    int ver = 0;
+                    for (byte pv : payload) {
+                        int u = pv & 0xFF;
+                        if (u >= 2) {
+                            ver = u;
+                            break;
+                        }
+                    }
+                    log("[Probe] RX v1 frame (" + payloadLen + "B, ver=" + ver + "): "
+                            + bytesToHexPrefix(rawHeader, 16));
+                    if (payload.length == 0 || ver >= 2) {
+                        synchronized (waiterLock) {
+                            if (waitingProbe) {
+                                waiterProbe = payload;
+                                waiterLock.notifyAll();
+                            }
+                        }
+                    } else {
+                        log("[Probe] Watch reported SPP version < 2: " + (payload[0] & 0xFF));
+                    }
+                    continue;
+                }
+
+                prev2 = prev1;
+                prev1 = b;
             }
         } catch (IOException e) {
-            if (!closing) {
-                log("Reader loop closed: " + e.getMessage());
+            if (!closing && gen == sessionGen.get() && rGen == readerGen.get()) {
+                log("[RFCOMM] Reader loop closed: " + e.getMessage());
             }
         } finally {
-            wakeAllWaiters();
+            if (gen == sessionGen.get() && rGen == readerGen.get()) {
+                readerDead = true;
+                wakeAllWaiters(gen);
+            }
         }
     }
 
-    private void handleL2Frame(byte[] l2) {
-        if (l2 == null || l2.length < 2) {
+    private void handleL2Frame(byte[] l2, int gen) {
+        if (gen != sessionGen.get() || l2 == null || l2.length < 2) {
             return;
         }
         int channel = l2[0] & 0xFF;
@@ -745,23 +1044,26 @@ final class XiaomiBandSpp {
         } else if (opcode == L2_OP_WRITE_ENC) {
             byte[] dk = decKey;
             if (dk == null) {
-                log("Received encrypted L2 packet before auth keys derived");
+                log("[Auth 1/27] Received encrypted L2 packet before auth keys derived");
                 return;
             }
             try {
                 pbBytes = aesCtrCrypt(dk, body);
             } catch (GeneralSecurityException e) {
-                log("AES-CTR decrypt failed: " + e.getMessage());
+                log("[Auth 1/27] AES-CTR decrypt failed: " + e.getMessage());
                 return;
             }
         } else {
             return;
         }
 
-        handleWearPacket(pbBytes);
+        handleWearPacket(pbBytes, gen);
     }
 
-    private void handleWearPacket(byte[] pbBytes) {
+    private void handleWearPacket(byte[] pbBytes, int gen) {
+        if (gen != sessionGen.get()) {
+            return;
+        }
         List<ProtoField> fields = parseProtoFields(pbBytes);
         int type = (int) findVarintField(fields, 1, -1);
         int id = (int) findVarintField(fields, 2, -1);
@@ -769,16 +1071,20 @@ final class XiaomiBandSpp {
         if (type == WP_TYPE_ACCOUNT) {
             byte[] accountPayload = findBytesField(fields, WP_FIELD_ACCOUNT);
             if (id == ACCOUNT_ID_VERIFY) {
+                byte[] p = accountPayload != null ? accountPayload : new byte[0];
+                log("[Auth 1/26] RX DeviceVerify (" + p.length + "B): " + bytesToHexPrefix(p, 16));
                 synchronized (waiterLock) {
                     if (waitingAccount26) {
-                        waiterAccount26 = accountPayload != null ? accountPayload : new byte[0];
+                        waiterAccount26 = p;
                         waiterLock.notifyAll();
                     }
                 }
             } else if (id == ACCOUNT_ID_CONFIRM) {
+                byte[] p = accountPayload != null ? accountPayload : new byte[0];
+                log("[Auth 1/27] RX DeviceConfirm (" + p.length + "B): " + bytesToHexPrefix(p, 16));
                 synchronized (waiterLock) {
                     if (waitingAccount27) {
-                        waiterAccount27 = accountPayload != null ? accountPayload : new byte[0];
+                        waiterAccount27 = p;
                         waiterLock.notifyAll();
                     }
                 }
@@ -830,7 +1136,7 @@ final class XiaomiBandSpp {
                     }
                     break;
                 case TPA_ID_GET_STATUS:
-                    handleIncomingStatusQuery(tpaPayload);
+                    handleIncomingStatusQuery(tpaPayload, gen);
                     break;
                 case TPA_ID_RECV_MESSAGE:
                     handleIncomingAppMessage(tpaPayload);
@@ -841,7 +1147,7 @@ final class XiaomiBandSpp {
         }
     }
 
-    private void performAuthHandshake(byte[] authKey) throws IOException, GeneralSecurityException {
+    private void performAuthHandshake(byte[] authKey, int gen) throws IOException, GeneralSecurityException {
         SecureRandom rng = new SecureRandom();
         byte[] phoneNonce = new byte[16];
         rng.nextBytes(phoneNonce);
@@ -856,11 +1162,15 @@ final class XiaomiBandSpp {
             waiterAccount26 = null;
             waitingAccount26 = true;
         }
-        if (!sendPlaintextPb(wp26)) {
+        log("[Auth 1/26] TX AppVerify (" + wp26.length + "B)");
+        if (!sendPlaintextPb(wp26, gen)) {
+            synchronized (waiterLock) {
+                waitingAccount26 = false;
+            }
             throw new IOException("Failed to send Account 1/26 AppVerify");
         }
 
-        byte[] rsp26 = awaitWaiter(() -> waiterAccount26, HANDSHAKE_TIMEOUT_MS);
+        byte[] rsp26 = awaitWaiter(() -> waiterAccount26, HANDSHAKE_TIMEOUT_MS, gen);
         synchronized (waiterLock) {
             waitingAccount26 = false;
         }
@@ -895,6 +1205,7 @@ final class XiaomiBandSpp {
         if (!MessageDigest.isEqual(watchHmac, expectedWatchHmac)) {
             throw new IOException("Band HMAC verification failed (wrong encryptKey?)");
         }
+        log("[Auth 1/26] Device HMAC verified");
 
         // Compute phoneHmac = HMAC-SHA256(encKey, phoneNonce || watchNonce)
         byte[] phoneHmac = hmacSha256(ek, concat(phoneNonce, watchNonce));
@@ -922,11 +1233,15 @@ final class XiaomiBandSpp {
             waiterAccount27 = null;
             waitingAccount27 = true;
         }
-        if (!sendPlaintextPb(wp27)) {
+        log("[Auth 1/27] TX AppConfirm (" + wp27.length + "B)");
+        if (!sendPlaintextPb(wp27, gen)) {
+            synchronized (waiterLock) {
+                waitingAccount27 = false;
+            }
             throw new IOException("Failed to send Account 1/27 AppConfirm");
         }
 
-        byte[] rsp27 = awaitWaiter(() -> waiterAccount27, HANDSHAKE_TIMEOUT_MS);
+        byte[] rsp27 = awaitWaiter(() -> waiterAccount27, HANDSHAKE_TIMEOUT_MS, gen);
         synchronized (waiterLock) {
             waitingAccount27 = false;
         }
@@ -950,84 +1265,144 @@ final class XiaomiBandSpp {
         this.encKey = ek;
         this.decNonce = dn;
         this.encNonce = en;
+        log("[Auth 1/27] Auth confirmed (result=1)");
     }
 
-    private void requestInstalledList() {
+    private void requestInstalledList(int gen) {
         try {
+            log("[Apps 20/0] Requesting installed app list");
             byte[] wp = encodeWearPacket(WP_TYPE_THIRDPARTY_APP, TPA_ID_GET_INSTALLED_LIST,
                     WP_FIELD_THIRDPARTY_APP, new byte[0]);
             synchronized (waiterLock) {
                 waiterTpa0 = null;
                 waitingTpa0 = true;
             }
-            if (sendEncryptedPb(wp)) {
-                awaitWaiter(() -> waiterTpa0, 4000);
+            if (sendEncryptedPb(wp, gen)) {
+                byte[] rsp = awaitWaiter(() -> waiterTpa0, 4000, gen);
+                if (rsp == null) {
+                    log("[Apps 20/0] Timed out waiting for installed list");
+                }
             }
             synchronized (waiterLock) {
                 waitingTpa0 = false;
             }
         } catch (Exception e) {
-            log("GET_INSTALLED_LIST failed: " + e.getMessage());
+            log("[Apps 20/0] GET_INSTALLED_LIST failed: " + e.getMessage());
         }
     }
 
     private void captureFingerprintFromInstalledList(byte[] tpaPayload) {
-        String found = findFingerprintInProtoTree(tpaPayload, BAND_APP_PACKAGE, 0);
-        if (found != null && !found.isEmpty()) {
+        List<String> seenApps = new ArrayList<>();
+        byte[] found = findFingerprintInProtoTree(tpaPayload, BAND_APP_PACKAGE, 0, seenApps);
+        if (!seenApps.isEmpty()) {
+            log("[Apps 20/0] Installed apps (" + seenApps.size() + "): " + seenApps);
+        } else {
+            log("[Apps 20/0] Empty/unparsed installed list (" + tpaPayload.length + "B): "
+                    + bytesToHexPrefix(tpaPayload, 16));
+        }
+        if (found != null && found.length > 0) {
             appFingerprint = found;
-            log("Captured fingerprint for " + BAND_APP_PACKAGE + ": " + found);
+            log("[Apps 20/0] Captured raw fingerprint for " + BAND_APP_PACKAGE
+                    + " fpLen=" + found.length + " (" + bytesToHexPrefix(found, 16) + ")");
         }
     }
 
-    private static String findFingerprintInProtoTree(byte[] bytes, String targetPkg, int depth) {
+    static byte[] findFingerprintInProtoTree(byte[] bytes, String targetPkg, int depth) {
+        return findFingerprintInProtoTree(bytes, targetPkg, depth, null);
+    }
+
+    private static byte[] findFingerprintInProtoTree(
+            byte[] bytes, String targetPkg, int depth, List<String> seenApps) {
         if (bytes == null || bytes.length == 0 || depth > 4) {
             return null;
         }
         List<ProtoField> fields = parseProtoFields(bytes);
-        String pkg = null;
-        String f2 = null;
-        String f3 = null;
+        byte[] f1 = null;
+        byte[] f2 = null;
+        byte[] f3 = null;
         for (ProtoField f : fields) {
             if (f.wireType == 2 && f.bytesValue != null) {
-                if (f.fieldNumber == 1 && isPrintableAscii(f.bytesValue)) {
-                    pkg = f.asString();
-                } else if (f.fieldNumber == 2 && isPrintableAscii(f.bytesValue)) {
-                    f2 = f.asString();
-                } else if (f.fieldNumber == 3 && isPrintableAscii(f.bytesValue)) {
-                    f3 = f.asString();
+                if (f.fieldNumber == 1 && f1 == null) {
+                    f1 = f.bytesValue;
+                } else if (f.fieldNumber == 2 && f2 == null) {
+                    f2 = f.bytesValue;
+                } else if (f.fieldNumber == 3 && f3 == null) {
+                    f3 = f.bytesValue;
                 }
             }
         }
-        if (targetPkg.equals(pkg)) {
-            if (f3 != null && !f3.isEmpty()) return f3;
-            if (f2 != null && !f2.isEmpty()) return f2;
+
+        byte[] matched = null;
+        boolean f1IsPkgString = f1 != null && isPrintableAscii(f1);
+        if (f1 != null && f1.length > 0) {
+            String pkg = new String(f1, StandardCharsets.UTF_8);
+            byte[] fp = selectFingerprintBytes(f2, f3);
+            if (seenApps != null && f1IsPkgString && (fp != null || pkg.indexOf('.') > 0)) {
+                seenApps.add(pkg + " fpLen=" + (fp != null ? fp.length : 0));
+            }
+            if (targetPkg != null && targetPkg.equals(pkg) && fp != null) {
+                matched = fp;
+                if (seenApps == null) {
+                    return matched;
+                }
+            }
         }
+
         for (ProtoField f : fields) {
             if (f.wireType == 2 && f.bytesValue != null && f.bytesValue.length >= 4) {
-                String nested = findFingerprintInProtoTree(f.bytesValue, targetPkg, depth + 1);
-                if (nested != null) {
-                    return nested;
+                if (f.fieldNumber == 1 && f1IsPkgString) {
+                    continue;
+                }
+                if (matched != null && f.bytesValue == matched) {
+                    continue;
+                }
+                byte[] nested = findFingerprintInProtoTree(
+                        f.bytesValue, targetPkg, depth + 1, seenApps);
+                if (nested != null && matched == null) {
+                    matched = nested;
+                    if (seenApps == null) {
+                        return matched;
+                    }
                 }
             }
+        }
+        return matched;
+    }
+
+    private static byte[] selectFingerprintBytes(byte[] f2, byte[] f3) {
+        if (f2 != null && f2.length >= 16 && f2.length <= 32) {
+            return f2;
+        }
+        if (f3 != null && f3.length >= 16 && f3.length <= 32) {
+            return f3;
+        }
+        if (f2 != null && f2.length > 0) {
+            return f2;
+        }
+        if (f3 != null && f3.length > 0) {
+            return f3;
         }
         return null;
     }
 
-    private void handleIncomingStatusQuery(byte[] tpaPayload) {
+    private void handleIncomingStatusQuery(byte[] tpaPayload, int gen) {
         String pkg = BAND_APP_PACKAGE;
-        String fp = appFingerprint;
+        byte[] fp = appFingerprint;
         if (tpaPayload != null) {
             List<ProtoField> outer = parseProtoFields(tpaPayload);
             for (ProtoField f : outer) {
                 if (f.wireType == 2 && f.bytesValue != null) {
                     List<ProtoField> inner = parseProtoFields(f.bytesValue);
                     String p = findStringField(inner, 1);
-                    String innerFp = findStringField(inner, 2);
+                    byte[] innerFp = findBytesField(inner, 2);
                     if (p != null && !p.isEmpty()) pkg = p;
-                    if (innerFp != null && !innerFp.isEmpty()) {
+                    if (innerFp != null && innerFp.length > 0) {
                         fp = innerFp;
-                        if (BAND_APP_PACKAGE.equals(pkg) && appFingerprint.isEmpty()) {
+                        if (BAND_APP_PACKAGE.equals(pkg)
+                                && (appFingerprint == null || appFingerprint.length == 0)) {
                             appFingerprint = innerFp;
+                            log("[Apps 20/0] Captured raw fingerprint from 20/6 query fpLen="
+                                    + innerFp.length);
                         }
                     }
                     break;
@@ -1036,21 +1411,25 @@ final class XiaomiBandSpp {
         }
 
         final String replyPkg = pkg;
-        final String replyFp = fp;
+        final byte[] replyFp = fp;
         // Dispatch 20/7 off the reader thread so we never block reader ACK processing.
         Thread replyThread = new Thread(() -> {
+            if (gen != sessionGen.get() || closing || readerDead) {
+                return;
+            }
             try {
                 byte[] statusBody = concat(
                         encodeString(1, replyPkg),
-                        replyFp != null && !replyFp.isEmpty() ? encodeString(2, replyFp) : new byte[0],
+                        encodeLengthDelimited(2, replyFp == null ? new byte[0] : replyFp),
                         encodeVarintField(3, 1L)); // status = 1 (CONNECTED)
                 byte[] tpa = encodeLengthDelimited(7, statusBody);
                 byte[] wp = encodeWearPacket(WP_TYPE_THIRDPARTY_APP, TPA_ID_SEND_STATUS,
                         WP_FIELD_THIRDPARTY_APP, tpa);
-                sendEncryptedPb(wp);
-                log("Auto-replied 20/7 CONNECTED for " + replyPkg);
+                sendEncryptedPb(wp, gen);
+                log("[Apps 20/0] Auto-replied 20/7 CONNECTED for " + replyPkg
+                        + " (fpLen=" + (replyFp != null ? replyFp.length : 0) + ")");
             } catch (Exception e) {
-                log("20/7 auto-reply failed: " + e.getMessage());
+                log("[Apps 20/0] 20/7 auto-reply failed: " + e.getMessage());
             }
         }, "XiaomiBandSpp-20-7");
         replyThread.setDaemon(true);
@@ -1096,17 +1475,17 @@ final class XiaomiBandSpp {
     // L1 / L2 Transport I/O
     // =========================================================================
 
-    private boolean sendPlaintextPb(byte[] wearPacket) {
+    private boolean sendPlaintextPb(byte[] wearPacket, int gen) {
         byte[] l2 = new byte[2 + wearPacket.length];
         l2[0] = (byte) L2_CH_PB;
         l2[1] = (byte) L2_OP_WRITE;
         System.arraycopy(wearPacket, 0, l2, 2, wearPacket.length);
-        return sendL1DataWithAck(l2);
+        return sendL1DataWithAck(l2, gen);
     }
 
-    private boolean sendEncryptedPb(byte[] wearPacket) throws GeneralSecurityException {
+    private boolean sendEncryptedPb(byte[] wearPacket, int gen) throws GeneralSecurityException {
         byte[] ek = encKey;
-        if (ek == null) {
+        if (ek == null || gen != sessionGen.get()) {
             return false;
         }
         byte[] cipher = aesCtrCrypt(ek, wearPacket);
@@ -1114,19 +1493,21 @@ final class XiaomiBandSpp {
         l2[0] = (byte) L2_CH_PB;
         l2[1] = (byte) L2_OP_WRITE_ENC;
         System.arraycopy(cipher, 0, l2, 2, cipher.length);
-        return sendL1DataWithAck(l2);
+        return sendL1DataWithAck(l2, gen);
     }
 
-    private boolean sendL1DataWithAck(byte[] l2Payload) {
+    private boolean sendL1DataWithAck(byte[] l2Payload, int gen) {
         synchronized (dataSendLock) {
-            if (closing || outStream == null) {
+            if (readerDead || closing || gen != sessionGen.get() || outStream == null) {
                 return false;
             }
-            int seq = txSeq & 0xFF;
-            txSeq = (txSeq + 1) & 0xFF;
+            int seq = txSeq.getAndIncrement() & 0xFF;
             byte[] frame = buildL1Frame(L1_TYPE_DATA, seq, l2Payload);
 
             for (int attempt = 0; attempt < L1_MAX_RETRIES; attempt++) {
+                if (readerDead || closing || gen != sessionGen.get()) {
+                    return false;
+                }
                 synchronized (ackLock) {
                     pendingAckSeq = seq;
                     ackResult = 0;
@@ -1134,13 +1515,13 @@ final class XiaomiBandSpp {
                 try {
                     writeRaw(frame);
                 } catch (IOException e) {
-                    log("L1 DATA write error: " + e.getMessage());
+                    log("[L1Start] L1 DATA write error: " + e.getMessage());
                     return false;
                 }
 
                 long deadline = System.currentTimeMillis() + L1_ACK_TIMEOUT_MS;
                 synchronized (ackLock) {
-                    while (!closing && ackResult == 0) {
+                    while (!closing && !readerDead && gen == sessionGen.get() && ackResult == 0) {
                         long rem = deadline - System.currentTimeMillis();
                         if (rem <= 0) {
                             break;
@@ -1157,14 +1538,20 @@ final class XiaomiBandSpp {
                     if (res == 1) {
                         return true;
                     }
+                    if (readerDead || closing || gen != sessionGen.get()) {
+                        return false;
+                    }
                 }
-                log("L1 DATA seq=" + seq + " retry " + (attempt + 1) + "/" + L1_MAX_RETRIES);
+                log("[L1Start] L1 DATA seq=" + seq + " retry " + (attempt + 1) + "/" + L1_MAX_RETRIES);
             }
             return false;
         }
     }
 
-    private void onL1Ack(int seq, boolean ok) {
+    private void onL1Ack(int seq, boolean ok, int gen) {
+        if (gen != sessionGen.get()) {
+            return;
+        }
         synchronized (ackLock) {
             if (pendingAckSeq == seq) {
                 ackResult = ok ? 1 : -1;
@@ -1195,20 +1582,6 @@ final class XiaomiBandSpp {
         }
     }
 
-    private static boolean syncToA5A5(InputStream in) throws IOException {
-        int prev = -1;
-        while (true) {
-            int b = in.read();
-            if (b < 0) {
-                return false;
-            }
-            if (prev == 0xA5 && b == 0xA5) {
-                return true;
-            }
-            prev = b;
-        }
-    }
-
     private static byte[] readExact(InputStream in, int len) throws IOException {
         byte[] buf = new byte[len];
         int off = 0;
@@ -1226,13 +1599,16 @@ final class XiaomiBandSpp {
         byte[] get();
     }
 
-    private byte[] awaitWaiter(ByteSupplier supplier, long timeoutMs) {
+    private byte[] awaitWaiter(ByteSupplier supplier, long timeoutMs, int gen) {
         long deadline = System.currentTimeMillis() + timeoutMs;
         synchronized (waiterLock) {
-            while (!closing) {
+            while (true) {
                 byte[] val = supplier.get();
                 if (val != null) {
                     return val;
+                }
+                if (readerDead || closing || gen != sessionGen.get()) {
+                    return null;
                 }
                 long rem = deadline - System.currentTimeMillis();
                 if (rem <= 0) {
@@ -1245,8 +1621,14 @@ final class XiaomiBandSpp {
                     return null;
                 }
             }
-            return null;
         }
+    }
+
+    private void wakeAllWaiters(int gen) {
+        if (gen != sessionGen.get()) {
+            return;
+        }
+        wakeAllWaiters();
     }
 
     private void wakeAllWaiters() {
@@ -1255,6 +1637,24 @@ final class XiaomiBandSpp {
         }
         synchronized (waiterLock) {
             waiterLock.notifyAll();
+        }
+    }
+
+    private static void closeSocketQuietly(BluetoothSocket s) {
+        if (s != null) {
+            try {
+                s.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private static void sleepQuietly(long ms) {
+        if (ms <= 0) return;
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -1325,11 +1725,11 @@ final class XiaomiBandSpp {
                 } catch (IllegalArgumentException ignored) {
                 }
             }
-            // Match partial MAC suffix against bonded devices.
+            // Match partial/masked MAC suffix against bonded devices (e.g. XX:XX:XX:XX:B5:10 -> B5:10).
             try {
                 Set<BluetoothDevice> bonded = adapter.getBondedDevices();
                 if (bonded != null) {
-                    String tail = clean.replace("*", "");
+                    String tail = extractMacTail(clean);
                     for (BluetoothDevice d : bonded) {
                         String addr = d.getAddress();
                         if (addr != null && !tail.isEmpty()
@@ -1342,6 +1742,15 @@ final class XiaomiBandSpp {
             }
         }
         return findBondedBandDevice(context);
+    }
+
+    static String extractMacTail(String macOrSuffix) {
+        if (macOrSuffix == null) {
+            return "";
+        }
+        String clean = macOrSuffix.trim().toUpperCase(Locale.US);
+        String tail = clean.replaceAll("^(?:[X*]{2}:)+", "");
+        return tail.replace("*", "");
     }
 
     private static BluetoothAdapter getBluetoothAdapter(Context context) {
@@ -1777,21 +2186,18 @@ final class XiaomiBandSpp {
     // Protobuf & Utility Helpers
     // =========================================================================
 
-    private static byte[] encodeBasicInfo(String pkg, String fingerprint) {
+    static byte[] encodeBasicInfo(String pkg, byte[] fp) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         writeString(out, 1, pkg);
-        if (fingerprint != null && !fingerprint.isEmpty()) {
-            writeString(out, 2, fingerprint);
-        }
+        writeLengthDelimited(out, 2, fp == null ? new byte[0] : fp);
         return out.toByteArray();
     }
 
-    private static byte[] encodeTpaMessage(String pkg, String fingerprint, byte[] data) {
+    static byte[] encodeTpaMessage(String pkg, byte[] fp, byte[] content) {
+        byte[] data = content != null ? content : new byte[0];
         ByteArrayOutputStream out = new ByteArrayOutputStream(32 + data.length);
         writeString(out, 1, pkg);
-        if (fingerprint != null && !fingerprint.isEmpty()) {
-            writeString(out, 2, fingerprint);
-        }
+        writeLengthDelimited(out, 2, fp == null ? new byte[0] : fp);
         writeLengthDelimited(out, 3, data);
         return out.toByteArray();
     }
@@ -1974,7 +2380,31 @@ final class XiaomiBandSpp {
         return true;
     }
 
-    private void setState(int newState, String msg) {
+    private static String bytesToHexPrefix(byte[] data, int maxLen) {
+        if (data == null || data.length == 0) {
+            return "<empty>";
+        }
+        int n = Math.min(data.length, maxLen);
+        StringBuilder sb = new StringBuilder(n * 3 + 4);
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(' ');
+            int v = data[i] & 0xFF;
+            sb.append(HEX_CHARS[v >>> 4]).append(HEX_CHARS[v & 0x0F]);
+        }
+        if (data.length > n) {
+            sb.append(" ...");
+        }
+        return sb.toString();
+    }
+
+    private void setState(int newState, String msg, int gen) {
+        if (gen != sessionGen.get()) {
+            return;
+        }
+        setStateForce(newState, msg);
+    }
+
+    private void setStateForce(int newState, String msg) {
         state = newState;
         if (listener != null) {
             try {
@@ -1985,7 +2415,14 @@ final class XiaomiBandSpp {
     }
 
     private void log(String line) {
-        if (listener != null && line != null) {
+        if (line == null) {
+            return;
+        }
+        try {
+            Log.i("XiaomiBandSpp", line);
+        } catch (Throwable ignored) {
+        }
+        if (listener != null) {
             try {
                 listener.onLog(line);
             } catch (RuntimeException ignored) {

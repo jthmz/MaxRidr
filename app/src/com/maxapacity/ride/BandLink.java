@@ -499,16 +499,23 @@ final class BandLink {
 
     XiaomiBandSpp.Credentials tryImportFromDownloads() {
         List<File> candidates = new ArrayList<>();
-        candidates.add(new File("/sdcard/Download/XiaomiFit.main.log"));
-        candidates.add(new File(
-                "/sdcard/Android/data/com.xiaomi.wearable/files/log/XiaomiFit.main.log"));
+        String[] logNames = {"XiaomiFit.main.log", "XiaomiFit.device.log"};
+        for (String name : logNames) {
+            candidates.add(new File("/sdcard/Download/" + name));
+        }
+        for (String name : logNames) {
+            candidates.add(new File(
+                    "/sdcard/Android/data/com.xiaomi.wearable/files/log/" + name));
+        }
         try {
             File dl = Environment.getExternalStoragePublicDirectory(
                     Environment.DIRECTORY_DOWNLOADS);
             if (dl != null) {
-                File f = new File(dl, "XiaomiFit.main.log");
-                if (!f.getAbsolutePath().equals("/sdcard/Download/XiaomiFit.main.log")) {
-                    candidates.add(f);
+                for (String name : logNames) {
+                    File f = new File(dl, name);
+                    if (!f.getAbsolutePath().equals("/sdcard/Download/" + name)) {
+                        candidates.add(f);
+                    }
                 }
             }
         } catch (RuntimeException ignored) {
@@ -527,7 +534,7 @@ final class BandLink {
             } catch (IOException | SecurityException ignored) {
             }
         }
-        appendLog("No readable XiaomiFit.main.log found");
+        appendLog("No readable XiaomiFit.main.log or XiaomiFit.device.log found");
         notifyListeners();
         return null;
     }

@@ -16,6 +16,7 @@ import org.robolectric.annotation.Config;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.List;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -404,5 +405,96 @@ public class BandTest {
         assertNotNull(fromZip);
         assertEquals("a1b2c3d4e5f60718293a4b5c6d7e8f90", fromZip.encryptKeyHex);
         assertEquals("D4:1B:81:6E:B5:10", fromZip.mac);
+    }
+
+    // ---- Binary App Fingerprint & Masked MAC Tail --------------------------
+
+    @Test
+    public void binaryAppFingerprintRoundTripsWithoutUtf8Corruption() {
+        // Real Band 11 raw 20-byte SHA-1 cert digest style fingerprint with non-ASCII / invalid UTF-8 bytes
+        byte[] rawFp = {
+                23, 125, -18, 74, (byte) 0xFF, (byte) 0xFE, (byte) 0x80, 0x00,
+                (byte) 0xC3, 0x28, (byte) 0xA0, (byte) 0xA1, 0x19, -55, -1, 0x7F,
+                0x10, -128, 0x5A, (byte) 0xE2
+        };
+        assertEquals(20, rawFp.length);
+
+        // 1. encodeBasicInfo preserves raw binary bytes verbatim in field 2
+        byte[] basicInfo = XiaomiBandSpp.encodeBasicInfo(XiaomiBandSpp.BAND_APP_PACKAGE, rawFp);
+        List<XiaomiBandSpp.ProtoField> basicFields = XiaomiBandSpp.parseProtoFields(basicInfo);
+        assertEquals(2, basicFields.size());
+        assertEquals(1, basicFields.get(0).fieldNumber);
+        assertEquals(XiaomiBandSpp.BAND_APP_PACKAGE, basicFields.get(0).asString());
+        assertEquals(2, basicFields.get(1).fieldNumber);
+        assertArrayEquals(rawFp, basicFields.get(1).bytesValue);
+
+        // Null fingerprint writes empty length-delimited field 2 cleanly
+        byte[] emptyFpBasic = XiaomiBandSpp.encodeBasicInfo(XiaomiBandSpp.BAND_APP_PACKAGE, null);
+        List<XiaomiBandSpp.ProtoField> emptyFields = XiaomiBandSpp.parseProtoFields(emptyFpBasic);
+        assertEquals(2, emptyFields.size());
+        assertEquals(0, emptyFields.get(1).bytesValue.length);
+
+        // 2. encodeTpaMessage preserves raw binary fingerprint in field 2 + payload in field 3
+        byte[] msgPayload = "{\"v\":1,\"t\":\"HELLO\"}".getBytes(StandardCharsets.UTF_8);
+        byte[] tpaMsg = XiaomiBandSpp.encodeTpaMessage(
+                XiaomiBandSpp.BAND_APP_PACKAGE, rawFp, msgPayload);
+        List<XiaomiBandSpp.ProtoField> msgFields = XiaomiBandSpp.parseProtoFields(tpaMsg);
+        assertEquals(3, msgFields.size());
+        assertEquals(XiaomiBandSpp.BAND_APP_PACKAGE, msgFields.get(0).asString());
+        assertArrayEquals(rawFp, msgFields.get(1).bytesValue);
+        assertArrayEquals(msgPayload, msgFields.get(2).bytesValue);
+
+        // 3. findFingerprintInProtoTree extracts raw 20-byte binary fingerprint from nested 20/0 list
+        byte[] otherApp = XiaomiBandSpp.encodeBasicInfo("com.xiaomi.weather",
+                new byte[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
+        ByteArrayOutputStream listBuf = new ByteArrayOutputStream();
+        // Repeated field 1 (tag 0x0A) entries inside BasicInfoList
+        listBuf.write(0x0A);
+        listBuf.write(otherApp.length);
+        listBuf.write(otherApp, 0, otherApp.length);
+        listBuf.write(0x0A);
+        listBuf.write(basicInfo.length);
+        listBuf.write(basicInfo, 0, basicInfo.length);
+        byte[] basicInfoList = listBuf.toByteArray();
+
+        // Wrap in outer ThirdpartyApp container (field 2, tag 0x12)
+        ByteArrayOutputStream tpaPayload = new ByteArrayOutputStream();
+        tpaPayload.write(0x12);
+        tpaPayload.write(basicInfoList.length);
+        tpaPayload.write(basicInfoList, 0, basicInfoList.length);
+
+        byte[] extracted = XiaomiBandSpp.findFingerprintInProtoTree(
+                tpaPayload.toByteArray(), XiaomiBandSpp.BAND_APP_PACKAGE, 0);
+        assertNotNull("Expected raw binary fingerprint to be extracted", extracted);
+        assertArrayEquals(rawFp, extracted);
+
+        // 4. Fallback to field 3 when field 2 is not 16-32 bytes
+        ByteArrayOutputStream f3Entry = new ByteArrayOutputStream();
+        byte[] pkgBytes = XiaomiBandSpp.BAND_APP_PACKAGE.getBytes(StandardCharsets.UTF_8);
+        f3Entry.write(0x0A);
+        f3Entry.write(pkgBytes.length);
+        f3Entry.write(pkgBytes, 0, pkgBytes.length);
+        f3Entry.write(0x12); // field 2: short 3-byte metadata (not 16-32 bytes)
+        f3Entry.write(3);
+        f3Entry.write(new byte[]{0x01, 0x02, 0x03}, 0, 3);
+        f3Entry.write(0x1A); // field 3: 20-byte raw binary fingerprint
+        f3Entry.write(rawFp.length);
+        f3Entry.write(rawFp, 0, rawFp.length);
+
+        byte[] extractedF3 = XiaomiBandSpp.findFingerprintInProtoTree(
+                f3Entry.toByteArray(), XiaomiBandSpp.BAND_APP_PACKAGE, 0);
+        assertNotNull("Expected field 3 fallback binary fingerprint", extractedF3);
+        assertArrayEquals(rawFp, extractedF3);
+    }
+
+    @Test
+    public void extractMacTailStripsMaskedPrefixOctets() {
+        assertEquals("B5:10", XiaomiBandSpp.extractMacTail("XX:XX:XX:XX:B5:10"));
+        assertEquals("B5:10", XiaomiBandSpp.extractMacTail("xx:xx:xx:xx:b5:10"));
+        assertEquals("B5:10", XiaomiBandSpp.extractMacTail("**:**:**:**:B5:10"));
+        assertEquals("81:6E:B5:10", XiaomiBandSpp.extractMacTail("XX:XX:81:6E:B5:10"));
+        assertEquals("D4:1B:81:6E:B5:10", XiaomiBandSpp.extractMacTail("D4:1B:81:6E:B5:10"));
+        assertTrue("D4:1B:81:6E:B5:10".endsWith(
+                XiaomiBandSpp.extractMacTail("XX:XX:XX:XX:B5:10")));
     }
 }
